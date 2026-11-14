@@ -859,6 +859,11 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
       {failure ? (
         <Text style={[styles.meta, { color: "#f87171" }]}>{failedRerun ? "The last re-run failed; this is the transcript from before it. " : ""}{failure.text}</Text>
       ) : null}
+      {rec.audioGaps ? (
+        <Text style={[styles.meta, { color: "#fbbf24" }]}>
+          {`${rec.audioGaps} part${rec.audioGaps > 1 ? "s" : ""} of this recording were lost before it was joined, so the audio has ${rec.audioGaps > 1 ? "gaps" : "a gap"} there.`}
+        </Text>
+      ) : null}
       {rec.audioConflict ? (
         <Text style={[styles.meta, { color: "#f87171" }]}>The cloud already holds different audio under this recording's name, so this phone's audio was not uploaded. Transcripts and links use the cloud's copy. To keep the phone's audio, share it from ⋯ before deleting anything.</Text>
       ) : null}

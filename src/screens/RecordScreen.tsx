@@ -163,6 +163,17 @@ const ARM_RETRY_MS = 5000;
 // A take shorter than this is an accidental Start/Stop. The recorder often
 // cannot finish a file that short, which then lands as a "damaged" entry.
 const MIN_TAKE_MS = 1500;
+// The clock alone never discards a take: on an APK without the monotonic
+// clock a wall-clock correction can make a long take read as zero. A take is
+// dropped only when its audio is also tiny (about 2 s of AAC plus header).
+const MAX_SHORT_TAKE_BYTES = 40_000;
+async function audioBytes(uris: string[]): Promise<number> {
+  let n = 0;
+  for (const u of uris) {
+    try { const i = await FileSystem.getInfoAsync(u); n += i.exists ? (i as any).size ?? 0 : 0; } catch { return Infinity; }
+  }
+  return n;
+}
 
 // The recorder lives at module scope, not in useAudioRecorder: the hook
 // releases it when the screen unmounts, and a swipe from recents, a render
@@ -1558,11 +1569,11 @@ export default function RecordScreen() {
       endTake(seq);
       return;
     }
-    if (ranMs < MIN_TAKE_MS) {
+    if (ranMs < MIN_TAKE_MS && (await audioBytes([uri])) < MAX_SHORT_TAKE_BYTES) {
       logEvent(`take under ${MIN_TAKE_MS} ms (${Math.round(ranMs)} ms), not kept`);
       await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
       if (startedAt) await clearPending(startedAt);
-      setStatus("Too short to keep (under 2 seconds): not saved.");
+      setStatus("Too short to keep (under 1.5 seconds): not saved.");
       endTake(seq);
       return;
     }
@@ -1652,12 +1663,12 @@ export default function RecordScreen() {
   /** A segmented take under MIN_TAKE_MS: its segments are deleted, not
    *  saved. True when it was dropped (the caller returns). */
   async function droppedShortTake(ranMs: number, startedAt: string | null, seq: number): Promise<boolean> {
-    if (ranMs >= MIN_TAKE_MS) return false;
+    if (ranMs >= MIN_TAKE_MS || segUris.current.length > 1 || (await audioBytes(segUris.current)) >= MAX_SHORT_TAKE_BYTES) return false;
     logEvent(`take under ${MIN_TAKE_MS} ms (${Math.round(ranMs)} ms), not kept`);
     for (const u of segUris.current) await FileSystem.deleteAsync(u, { idempotent: true }).catch(() => {});
     segUris.current = [];
     await clearPending(startedAt ?? undefined);
-    setStatus("Too short to keep (under 2 seconds): not saved.");
+    setStatus("Too short to keep (under 1.5 seconds): not saved.");
     endTake(seq);
     return true;
   }

@@ -1,5 +1,5 @@
 import { INBOX, Recording, Settings } from "./types";
-import {
+import { 
   audioPath,
   transcriptPath,
   aaiJsonPath,
@@ -11,7 +11,7 @@ import {
   writeAaiJson,
   commitMeta,
   deleteRecording,
-} from "./recordings";
+readMeta } from "./recordings";
 import { rememberSpeakers, rememberFolder } from "./storage";
 import {
   transcribe,
@@ -43,7 +43,7 @@ import {
 } from "./firebase";
 import { notify } from "./notifications";
 import { clearPending } from "./pendingTake";
-import { isCanonical, createRemote, uploadAudioOnce, retranscribeRemote, mergeAudioSegments, isNotFound, deleteRemote, beginUpload, endUpload } from "./cloud";
+import { isCanonical, createRemote, uploadAudioOnce, retranscribeRemote, mergeAudioSegments, isNotFound, deleteRemote, beginUpload, endUpload, uploadInFlight } from "./cloud";
 import { friendlyError } from "./errors";
 import { remoteCanonicalPath } from "./firebase";
 import { logEvent, getLogText } from "./log";
@@ -552,6 +552,10 @@ async function sendToServer(rec: Recording, settings: Settings): Promise<Recordi
 export async function deleteEverywhere(r: Recording, remoteOnly = false): Promise<void> {
   const signed = isFirebaseConfigured && isSignedIn();
   if (await isCanonical()) {
+    // An upload running now may create the server copy after this check, and
+    // the caller's copy of the record may predate it: decide on fresh state.
+    if (uploadInFlight.has(r.id)) throw PlainError("This recording is uploading right now. Wait a moment, then delete again.");
+    if (!remoteOnly) r = (await readMeta(r.id).catch(() => null)) ?? r;
     const onServer = !!r.remoteCreated || !!r.mergedInCloud || r.uploadStatus === "uploaded";
     if (onServer) {
       if (!signed) throw PlainError("Not signed in, so nothing was deleted: the server still has this recording and would bring it back. Sign in (Settings), then delete again.");
@@ -913,6 +917,9 @@ export async function retryPendingMerges(settings: Settings): Promise<number> {
 export async function retryMergeNow(id: string, settings: Settings): Promise<number> {
   await setBackoff(id, null);
   await setBackoff(`dl:${id}`, null);
+  // A pass already running read the wait before it was cleared and would skip
+  // this take; run a fresh one once it ends.
+  for (let i = 0; mergeRetryInFlight && i < 600; i++) await new Promise((res) => setTimeout(res, 500));
   return retryPendingMerges(settings);
 }
 
@@ -926,6 +933,7 @@ async function retryMerges(settings: Settings): Promise<number> {
     const mp = r.mergePending!;
     if (waiting(backoff[r.id])) continue;
     let step = "createRemote";
+    let gaps = 0;
     try {
       let remote = Array.from({ length: mp.count }, (_, i) => liveSegmentPath(mp.id, i));
       // Never uploaded in full (deferred to an allowed network, or cut off):
@@ -941,6 +949,7 @@ async function retryMerges(settings: Settings): Promise<number> {
         const got = await uploadMissingSegments(mp);
         if (got.gone) logEvent(`retry merge ${r.base}: ${got.gone} segments are on neither the phone nor the cloud`);
         if (!got.remote.length) throw PlainError("None of this recording's pieces are left on the phone or in the cloud.");
+        gaps = got.gone;
         remote = got.remote;
         await commitMeta(r, (cur) => (cur.mergePending ? { ...cur, mergePending: { ...cur.mergePending, uploaded: true } } : cur));
       }
@@ -964,6 +973,7 @@ async function retryMerges(settings: Settings): Promise<number> {
         if (got.gone) logEvent(`retry merge ${r.base}: ${got.gone} segments are on neither the phone nor the cloud`);
         if (!got.remote.length) throw PlainError("None of this recording's pieces are left on the phone or in the cloud.");
         logEvent(`retry merge ${r.base}: re-uploaded ${got.uploaded} missing segments`);
+        gaps = got.gone;
         remote = got.remote;
         step = "mergeAudio (after re-upload)";
         await mergeAudioSegments(remote, await mergeDest(r));
@@ -976,6 +986,8 @@ async function retryMerges(settings: Settings): Promise<number> {
         mergePending: undefined,
         mergeError: undefined,
         mergedInCloud: true,
+        // Pieces lost before the join leave holes the owner must be told of.
+        ...(gaps ? { audioGaps: gaps } : {}),
         mergeLocalPending: { id: mp.id, segments: mp.segments },
         transcriptStatus: cur.transcriptStatus === "none" ? "pending" : cur.transcriptStatus,
       }));
