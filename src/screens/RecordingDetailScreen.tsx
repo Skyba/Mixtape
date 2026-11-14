@@ -55,6 +55,7 @@ import {
   unpublishShare,
   shareUrl,
 } from "../firebase";
+import * as flow from "../recordingFlow";
 import { transcribeExisting, deleteEverywhere, isPlainError, retryPendingMerges } from "../recordingFlow";
 import { isCanonical, onCloudChange, getPeople, Person, updateShareNames, flushUploads } from "../cloud";
 import { friendlyError, transcriptionFailure, isPermanentRefusal } from "../errors";
@@ -75,7 +76,7 @@ import {
   rememberFolder,
   rememberSpeakers,
 } from "../storage";
-import { Recording } from "../types";
+import { Recording, Settings } from "../types";
 
 import { DEFAULT_SUMMARY_PROMPT, PROMPT_PRESETS } from "../prompts";
 import type { RootStackParamList } from "../../App";
@@ -782,13 +783,16 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
 
   async function retryMerge() {
     setBusy("Joining the audio…");
-    try { await retryPendingMerges(await getSettings()); } catch {}
+    // retryMergeNow comes with the capture branch (fix/round2); until that
+    // merge, the general retry.
+    const now = (flow as { retryMergeNow?: (id: string, s: Settings) => Promise<unknown> }).retryMergeNow;
+    try { const s = await getSettings(); await (now ? now(rec.id, s) : retryPendingMerges(s)); } catch {}
     const cur = await readMeta(rec.id).catch(() => null);
     setBusy("");
     if (!cur) return leaveDeleted();
     setRec(cur);
     if (cur.mergePending) Alert.alert("Not joined yet", cur.mergeError
-      ? `${friendlyError({ message: cur.mergeError })} The parts are kept on this phone.`
+      ? `${cur.mergeError.reason} The parts are kept on this phone.`
       : "It is tried again by itself when the app opens or syncs. The parts are kept on this phone.");
   }
 
@@ -879,12 +883,14 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
               : "Still joining the parts of this recording. Until then this phone plays and shares only the first part. The parts are kept safe on the phone."}
           </Text>
           {rec.mergePending && rec.mergeError ? (
-            <Text style={[styles.meta, { color: "#f87171" }]}>{`Joining keeps failing: ${friendlyError({ message: rec.mergeError })}`}</Text>
+            <Text style={[styles.meta, { color: rec.mergeError.kind === "waiting" ? "#fbbf24" : "#f87171" }]}>
+              {rec.mergeError.kind === "waiting" ? rec.mergeError.reason : `Joining failed${rec.mergeError.attempts > 1 ? ` ${rec.mergeError.attempts} times` : ""}: ${rec.mergeError.reason}`}
+            </Text>
           ) : null}
           {rec.mergePending ? (
             <View style={styles.actRow}>
               <TouchableOpacity style={styles.act} onPress={retryMerge} disabled={!!busy}>
-                <Text style={styles.actTxt}>Retry now</Text>
+                <Text style={styles.actTxt}>Try again</Text>
               </TouchableOpacity>
             </View>
           ) : null}

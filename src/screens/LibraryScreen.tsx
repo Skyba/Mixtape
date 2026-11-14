@@ -541,7 +541,7 @@ function Row({
   const title = rec.topic || split.title;
   const trust = remote ? "grey" : trustOf(rec);
   const status = [
-    rec.mergePending ? "finishing audio" : rec.mergeLocalPending ? "downloading full audio" : "",
+    rec.mergePending ? (rec.mergeError ? (rec.mergeError.kind === "waiting" ? "audio waits for Wi-Fi" : "joining audio failed") : "finishing audio") : rec.mergeLocalPending ? "downloading full audio" : "",
     rec.transcriptStatus === "pending" || rec.transcriptStatus === "processing" ? "transcribing" : "",
     rec.transcriptStatus === "error" ? (rec.transcriptStuck ? "checking with AssemblyAI" : "transcription failed") : "",
     !remote && rec.uploadStatus === "pending" ? "not uploaded" : "",

@@ -106,8 +106,9 @@ export type Recording = {
   transcriptError?: string;
   /** v2: the server refused to create this recording; uploads stop until the owner retries. */
   syncError?: string;
-  /** Why joining the live segments keeps failing (set by the merge retry). */
-  mergeError?: string;
+  /** Phone-only: why the live segments are not joined yet ("waiting" = held
+   *  for Wi-Fi or a connection). Cleared when the merge lands. */
+  mergeError?: { kind: "waiting" | "failed"; reason: string; step?: string; code?: string; attempts: number; at: string };
   language: string;
   /** What the server's auto-detection found; `language` stays the owner's pick. */
   detectedLanguage?: string;

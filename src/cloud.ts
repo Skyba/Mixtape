@@ -200,6 +200,13 @@ export async function createRemote(r: Recording, opId: string): Promise<void> {
  * the server says what it is, and we adopt it only when the checksum proves
  * it is our bytes. No checksum on either side is a conflict, not a pass.
  */
+/**
+ * Recordings whose upload is running somewhere (the save's tryUpload, a
+ * flush): a flush skips them instead of pushing the same file again.
+ */
+export const uploadInFlight = new Set<string>();
+export const beginUpload = (id: string): boolean => { if (uploadInFlight.has(id)) return false; uploadInFlight.add(id); return true; };
+export const endUpload = (id: string): void => { uploadInFlight.delete(id); };
 const uploading = new Map<string, Promise<"uploaded" | "adopted" | "conflict">>();
 export function uploadAudioOnce(r: Recording): Promise<"uploaded" | "adopted" | "conflict"> {
   // The save, the foreground handler and the background flush can each pick
@@ -360,6 +367,7 @@ async function doFlush(canUpload: boolean): Promise<number> {
   const all = await listRecordings();
   let n = 0;
   for (const r of all.filter((x) => x.uploadStatus === "pending" && !x.mergePending && !x.mergedInCloud && !x.damaged && !x.syncError)) {
+    if (!beginUpload(r.id)) continue;
     try {
       if (!r.remoteCreated) {
         try {
@@ -385,6 +393,8 @@ async function doFlush(canUpload: boolean): Promise<number> {
       n++;
     } catch (e: any) {
       logEvent(`flushUploads ${r.id}: ${String(e?.message ?? e)}`);
+    } finally {
+      endUpload(r.id);
     }
   }
   if (n) notifyChange();
