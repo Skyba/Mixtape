@@ -445,11 +445,13 @@ function makeCanonical({ db, bucket, fetchImpl, env, now, signer, isOwner }) {
       // The owner changed the language (or the names fed to identification)
       // while this job ran: what it produced is in the wrong language or
       // without the names. Publish it, then run again once, automatically.
-      const langStamp = (cur.fieldsUpdatedAt || {}).language || "";
-      const spkStamp = (cur.fieldsUpdatedAt || {}).speakers || "";
+      // Compared by value, not by stamp: an edit stamped on the phone before
+      // the claim can still land after it (the retranscribe call overtook
+      // the patch), and the job then ran with the old value. The re-run's
+      // claim records the values it used, so this cannot loop.
       const changedMeanwhile =
-        (langStamp > at.createdAt && (cur.language || "") !== (at.languageAtSubmit || "")) ||
-        (spkStamp > at.createdAt && JSON.stringify(cur.speakers || []) !== JSON.stringify(at.speakersAtSubmit || []));
+        ("languageAtSubmit" in at && (cur.language || "") !== (at.languageAtSubmit || "")) ||
+        ("speakersAtSubmit" in at && JSON.stringify(cur.speakers || []) !== JSON.stringify(at.speakersAtSubmit || []));
       const doc2 = {
         ...cur, attempts, active: null, current, status: changedMeanwhile ? "pending" : "done",
         // Which voices this transcript has: the phone colours by these, not
@@ -584,7 +586,7 @@ function makeCanonical({ db, bucket, fetchImpl, env, now, signer, isOwner }) {
     if (a.state === "submitted" && a.aaiTranscriptId && age(a.updatedAt) > SUBMITTED_STALE_MS) {
       const data = await (await doFetch(`${lib.AAI}/transcript/${a.aaiTranscriptId}`, { headers: { authorization: env.ASSEMBLYAI_KEY } })).json();
       if (data.status === "completed" || data.status === "error") {
-        return webhook({ uid, id, lockId: d.active, payload: { transcript_id: a.aaiTranscriptId, status: data.status, error: data.error } });
+        return webhook({ uid, id, lockId: d.active, payload: { transcript_id: a.aaiTranscriptId, status: data.status, ...(data.error ? { error: data.error } : {}) } });
       }
       // Still not done a day after submit: AssemblyAI is not finishing it.
       if (age(a.createdAt || a.updatedAt) > SUBMITTED_DEAD_MS) {
@@ -641,8 +643,59 @@ function makeCanonical({ db, bucket, fetchImpl, env, now, signer, isOwner }) {
   }
 
   // ---- retranscribe / delete / patch ----
+  // A claim whose submit answer was lost ("stuck") may be a live, paid job
+  // at AssemblyAI. Before a retry pays for a second one, look for it there:
+  // a job made after the claim from this exact audio object and generation.
+  // Returns the job, null when AssemblyAI has none, and throws when it could
+  // not be asked (then nothing new is submitted).
+  async function findLostJob(uid, id, doc, a) {
+    const objectPath = `rec2/${uid}/${id}/${audioName}`;
+    const known = new Set(Object.values(doc.attempts || {}).map((x) => x.aaiTranscriptId).filter(Boolean));
+    const since = Date.parse(a.createdAt || 0) - 5 * 60 * 1000;
+    const created = (t) => Date.parse(/Z|[+-]\d\d:?\d\d$/.test(t || "") ? t : `${t}Z`);
+    let url = `${lib.AAI}/transcript?limit=200`;
+    for (let page = 0; url && page < 10; page++) {
+      const res = await doFetch(url, { headers: { authorization: env.ASSEMBLYAI_KEY } });
+      if (!res || res.ok === false) throw new Error(`AssemblyAI list answered ${res && res.status}`);
+      const body = await res.json();
+      const list = (body && body.transcripts) || [];
+      for (const t of list) {
+        if (!t || !t.id || known.has(t.id) || typeof t.audio_url !== "string") continue;
+        if (!(created(t.created) >= since)) continue;
+        if (decodedPath(t.audio_url).includes(objectPath) && genFromAudioUrl(t.audio_url) === String(a.sourceAudioGeneration)) return t;
+      }
+      const oldest = list.length ? created(list[list.length - 1].created) : NaN;
+      url = list.length && oldest >= since ? body.page_details && body.page_details.prev_url : null;
+    }
+    return null;
+  }
+
   async function retranscribe(uid, id, opId) {
     if (!opId) throw new CanonError("invalid-argument", "opId required");
+    const snap = await docRef(uid, id).get();
+    const d0 = snap.exists ? snap.data() : null;
+    const lost = d0 && !d0.deletedAt && d0.status === "stuck" && d0.active && d0.attempts[d0.active];
+    if (lost && !(d0.ops && d0.ops[opId]) && !lost.aaiTranscriptId && ["needs-review", "claimed"].includes(lost.state)) {
+      const lockId = d0.active;
+      let job;
+      try { job = await findLostJob(uid, id, d0, lost); } catch (e) {
+        console.error("findLostJob", id, String((e && e.message) || e));
+        throw new CanonError("unavailable", "could not check AssemblyAI for the earlier job");
+      }
+      if (job) {
+        const r = await mutate(uid, id, (cur) => {
+          const at = cur.attempts && cur.attempts[lockId];
+          if (cur.active !== lockId || !at || at.aaiTranscriptId || !canMove(at.state, "submitted")) return null;
+          return { doc: { ...cur, status: "processing", attempts: { ...cur.attempts, [lockId]: { ...at, state: "submitted", aaiTranscriptId: job.id, updatedAt: iso() } } },
+            result: { queued: true, recovered: job.id } };
+        }, { opId });
+        if (r.result && r.result.recovered && (job.status === "completed" || job.status === "error")) {
+          await webhook({ uid, id, lockId, payload: { transcript_id: job.id, status: job.status, ...(job.error ? { error: job.error } : {}) } });
+        }
+        // Changed meanwhile (published, superseded): never a second job here.
+        return r.result || { queued: false };
+      }
+    }
     const r = await mutate(uid, id, (cur) => {
       if (cur.deletedAt) throw new CanonError("failed-precondition", "tombstoned");
       if (!cur.audio) throw new CanonError("failed-precondition", "no audio");
@@ -660,6 +713,14 @@ function makeCanonical({ db, bucket, fetchImpl, env, now, signer, isOwner }) {
   async function deleteRecording(uid, id, opId) {
     if (!opId) throw new CanonError("invalid-argument", "opId required");
     const r = await mutate(uid, id, (cur) => {
+      // Never created (a damaged take, a create that never landed): deleting
+      // it succeeds, and the tombstone stops a late create or upload.
+      if (!cur) {
+        if (!ID_RE.test(id)) throw new CanonError("not-found", "not found");
+        const t = iso();
+        return { doc: { id, uid, schema: 2, deletedAt: t, status: "none", rev: 0, active: null, current: null, audio: null,
+          attempts: {}, ops: {}, purge: null, createdAt: t, purgePending: true }, result: { deletedAt: t } };
+      }
       if (cur.deletedAt) return { doc: cur, result: { deletedAt: cur.deletedAt } };
       const t = iso();
       const attempts = { ...cur.attempts };
@@ -667,7 +728,7 @@ function makeCanonical({ db, bucket, fetchImpl, env, now, signer, isOwner }) {
         attempts[cur.active] = { ...attempts[cur.active], state: "superseded", updatedAt: t };
       }
       return { doc: { ...cur, attempts, active: null, status: "none", deletedAt: t, purgePending: true }, result: { deletedAt: t } };
-    }, { opId });
+    }, { opId, allowMissing: true });
     // The tombstone is committed, so nothing can recreate or republish the
     // recording; what follows is cleanup, which the sweep retries.
     await purge(uid, id).catch((e) => console.error("purge", id, String((e && e.message) || e)));
