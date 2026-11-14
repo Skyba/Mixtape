@@ -244,6 +244,15 @@ export default function SettingsScreen() {
     setTimeout(() => setSaved(false), 2000);
   }
 
+  // One tap used to sign out with no question; signed out, takes stay on
+  // the phone and are not transcribed with speakers.
+  function confirmSignOut() {
+    Alert.alert("Sign out?", "New recordings will stay on this phone and won't be uploaded or transcribed with speakers until you sign in again.", [
+      { text: "Cancel", style: "cancel" },
+      { text: "Sign out", style: "destructive", onPress: doSignOut },
+    ]);
+  }
+
   async function doSignOut() {
     setAuthBusy(true);
     try {
@@ -415,7 +424,7 @@ export default function SettingsScreen() {
           </View>
           <TouchableOpacity
             style={styles.signOut}
-            onPress={doSignOut}
+            onPress={confirmSignOut}
             disabled={authBusy}
           >
             <Text style={styles.saveTxt}>

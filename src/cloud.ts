@@ -226,7 +226,12 @@ export function startListener(): void {
   const q = query(collection(db(), "recordings", currentUid(), "items"), where("deletedAt", "==", null));
   unsub = onSnapshot(q, (snap) => {
     applying = applying.then(() => applySnapshot(snap)).catch((e) => logEvent(`listener error ${String(e?.message ?? e)}`));
-  }, (e) => logEvent(`listener failed ${String(e?.message ?? e)}`));
+  }, (e) => {
+    // A failed listener is dead (signed out mid-session, for one): let the
+    // next sync start a new one instead of believing this one still runs.
+    logEvent(`listener failed ${String(e?.message ?? e)}`);
+    unsub = null;
+  });
 }
 async function applySnapshot(snap: any): Promise<void> {
   const local = await listRecordings();
@@ -310,7 +315,10 @@ async function doPull(): Promise<number> {
       await FileSystem.moveAsync({ from: stage + "transcript.txt", to: dir + "transcript.txt" });
       await FileSystem.moveAsync({ from: stage + "utterances.aai.json", to: dir + "utterances.aai.json" });
       // The pointer flips last; transcriptPath()/aaiJsonPath() follow it.
-      await updateMeta(r.id, (c) => ({ ...c, transcriptLocalRev: cur.rev }));
+      // A transcript made on the phone named its own letters; the server's
+      // run has other ones, so that map goes with it.
+      await updateMeta(r.id, (c) => ({ ...c, transcriptLocalRev: cur.rev,
+        ...(c.deviceTranscript ? { deviceTranscript: undefined, ...(c.speakerLabels ? {} : { speakerMap: undefined }) } : {}) }));
       await FileSystem.deleteAsync(stage, { idempotent: true }).catch(() => {});
       n++;
       logEvent(`installed transcript r${cur.rev} for ${r.base}`);
@@ -321,16 +329,26 @@ async function doPull(): Promise<number> {
   return n;
 }
 
+let flushing: Promise<number> | null = null;
 /** Finishes uploads: creates missing documents, pushes audio once. */
-export async function flushUploads(canUpload: boolean): Promise<number> {
-  if (!(await isCanonical()) || !canUpload) return 0;
+export function flushUploads(canUpload: boolean): Promise<number> {
+  // Launch, foreground, sign-in and Sync can all land here at once.
+  if (flushing) return flushing;
+  flushing = doFlush(canUpload).finally(() => { flushing = null; });
+  return flushing;
+}
+async function doFlush(canUpload: boolean): Promise<number> {
+  if (!(await isCanonical()) || !canUpload || !isSignedIn()) return 0;
   const all = await listRecordings();
   let n = 0;
   for (const r of all.filter((x) => x.uploadStatus === "pending" && !x.mergePending && !x.mergedInCloud && !x.damaged)) {
     try {
       if (!r.remoteCreated) {
         await createRemote(r, `create:${r.id}`);
-        await updateMeta(r.id, (c) => ({ ...c, remoteCreated: true }));
+        // A transcript already here was made on the phone (signed out):
+        // the server transcribes the upload, and its run replaces this one.
+        await updateMeta(r.id, (c) => ({ ...c, remoteCreated: true,
+          ...(c.transcriptStatus === "done" && !c.transcriptRevision ? { deviceTranscript: true } : {}) }));
       }
       const res = await uploadAudioOnce(r);
       if (res === "conflict") { await updateMeta(r.id, (c) => ({ ...c, remoteCreated: true, uploadStatus: "skipped", audioConflict: true })); continue; }
@@ -348,6 +366,8 @@ export async function flushUploads(canUpload: boolean): Promise<number> {
  * One paid job per user request: the operation id is persisted on the
  * sidecar before the call and reused until the server acknowledges it.
  */
+/** The server has no document for this id (it never reached the server). */
+export const isNotFound = (e: any) => e?.code === "functions/not-found" || e?.code === "not-found";
 export async function retranscribeRemote(id: string): Promise<void> {
   const r = await updateMeta(id, (c) => ({ ...c, pendingOp: c.pendingOp ?? `re:${id}:${Date.now()}` }));
   await callAwake("retranscribe", { id, opId: r.rec.pendingOp }, 60000);

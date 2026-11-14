@@ -10,6 +10,7 @@ import {
   writeTranscript,
   writeAaiJson,
   commitMeta,
+  deleteRecording,
 } from "./recordings";
 import { rememberSpeakers, rememberFolder } from "./storage";
 import {
@@ -42,7 +43,7 @@ import {
 } from "./firebase";
 import { notify } from "./notifications";
 import { clearPending } from "./pendingTake";
-import { isCanonical, createRemote, uploadAudioOnce, retranscribeRemote, mergeAudioSegments } from "./cloud";
+import { isCanonical, createRemote, uploadAudioOnce, retranscribeRemote, mergeAudioSegments, isNotFound, deleteRemote } from "./cloud";
 import { remoteCanonicalPath } from "./firebase";
 import { logEvent, getLogText } from "./log";
 import { isPlayable } from "./mp4";
@@ -289,6 +290,16 @@ export async function processStop(args: StopArgs): Promise<Recording> {
 
   const cloudMode = isFirebaseConfigured && isSignedIn();
 
+  // Signed out on a phone that has seen canonical: the server will
+  // transcribe this once it is uploaded, so the phone spends nothing on a
+  // speaker-less on-device run. flushUploads sends it after sign-in.
+  if (!cloudMode && isFirebaseConfigured && (await isCanonical())) {
+    logEvent(`processStop done (signed out): kept on the phone, uploads and transcribes after sign-in`);
+    await notify("Saved on this phone — not signed in", `${rec.base}: sign in (Settings) and it uploads and is transcribed with speakers.`);
+    await flushLog();
+    return rec;
+  }
+
   // Cloud mode: upload with "pending" and let the backend transcribe with the
   // screen off. pullCloudTranscripts brings the finished transcript back — no
   // on-device AAI call that would stall while the app is backgrounded.
@@ -372,9 +383,19 @@ export async function transcribeExisting(
   settings: Settings
 ): Promise<Recording> {
   if (await isCanonical()) {
+    // Not on the server yet: uploading it is what starts the transcription.
+    if (!rec.remoteCreated || (!rec.mergedInCloud && rec.uploadStatus !== "uploaded")) return sendToServer(rec, settings);
     // The server re-runs it against the audio it holds; the listener brings
     // the result down. Nothing is transcribed on the phone.
-    await retranscribeRemote(rec.id);
+    try {
+      await retranscribeRemote(rec.id);
+    } catch (e) {
+      if (!isNotFound(e)) throw e;
+      logEvent(`retranscribe ${rec.id}: the server has no document, creating and uploading it`);
+      const r = await commitMeta(rec, (cur) => ({ ...cur, remoteCreated: false, pendingOp: undefined,
+        ...(cur.mergedInCloud ? {} : { uploadStatus: "pending" as const }) }));
+      return sendToServer(r, settings);
+    }
     return commitMeta(rec, (cur) => ({ ...cur, transcriptStatus: "pending" }));
   }
   activeTranscriptions.add(rec.id);
@@ -477,6 +498,59 @@ export async function processStopLive(args: LiveStopArgs): Promise<Recording> {
 // started meanwhile (Sync, the background task) would find their segments not
 // yet uploaded and push them all a second time.
 const activeMerges = new Set<string>();
+
+/** An error whose message is meant for the owner, shown as is. */
+const PlainError = (msg: string) => Object.assign(new Error(msg), { plain: true });
+export const isPlainError = (e: any) => !!e && e.plain === true;
+
+/**
+ * Canonical: a recording the server does not have is transcribed by sending
+ * it — the document, then the audio, whose arrival starts the server's run.
+ * Returns the recording with uploadStatus "pending" when the upload has to
+ * wait (offline, or a network the settings do not allow).
+ */
+async function sendToServer(rec: Recording, settings: Settings): Promise<Recording> {
+  if (rec.damaged) throw PlainError("This recording's file was never finished, so it can't be uploaded or transcribed.");
+  if (!isFirebaseConfigured || !isSignedIn()) {
+    throw PlainError("Not signed in. This recording is only on this phone. Sign in under Settings: it then uploads by itself and the server transcribes it with speakers.");
+  }
+  if (rec.mergePending) {
+    // Its audio is still in pieces; joining them starts the transcription.
+    retryPendingMerges(settings).catch(() => {});
+    return rec;
+  }
+  // A cloud-merged take's local file may be only its first segment.
+  const up = await tryUpload(rec, settings, { skipAudio: !!rec.mergedInCloud });
+  const r = await commitMeta(rec, (cur) => ({ ...cur, ...owned(up),
+    ...(up.remoteCreated && cur.transcriptStatus === "done" && !cur.transcriptRevision ? { deviceTranscript: true } : {}),
+    ...(up.uploadStatus === "uploaded" ? { transcriptStatus: "pending" as const } : {}) }));
+  logEvent(`transcribe ${rec.id}: sent to the server, upload=${r.uploadStatus}`);
+  return r;
+}
+
+/**
+ * Deletes on the server first under canonical: the tombstone is the record,
+ * and a phone-only delete comes back with the next snapshot. Refused (a
+ * PlainError, nothing deleted) when the server may hold it and cannot be
+ * reached. remoteOnly: no local entry to remove.
+ */
+export async function deleteEverywhere(r: Recording, remoteOnly = false): Promise<void> {
+  const signed = isFirebaseConfigured && isSignedIn();
+  if (await isCanonical()) {
+    const onServer = !!r.remoteCreated || !!r.mergedInCloud || r.uploadStatus === "uploaded";
+    if (onServer) {
+      if (!signed) throw PlainError("Not signed in, so nothing was deleted: the server still has this recording and would bring it back. Sign in (Settings), then delete again.");
+      try {
+        await deleteRemote(r.id);
+      } catch (e: any) {
+        if (!isNotFound(e)) throw PlainError(`Nothing was deleted: the server could not be reached (${String(e?.message ?? e)}). Try again when online.`);
+      }
+    }
+  } else if (signed) {
+    await deleteRemoteRecording(r).catch(() => {});
+  }
+  if (!remoteOnly) await deleteRecording(r);
+}
 
 /** createRemote is idempotent (opId), so one retry costs nothing. */
 async function createRemoteOnce(r: Recording): Promise<void> {

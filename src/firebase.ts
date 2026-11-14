@@ -120,7 +120,9 @@ export async function signInWithGoogleIdToken(
   await signInWithCredential(auth(), cred);
 }
 
+let userSignOut = false;
 export async function signOutFirebase(): Promise<void> {
+  userSignOut = true;
   await signOut(auth());
 }
 
@@ -128,6 +130,63 @@ export function subscribeAuth(
   cb: (email: string | null) => void
 ): () => void {
   return onAuthStateChanged(auth(), (u) => cb(u?.email ?? null));
+}
+
+/** Signed in or not (uid, not email: an account need not have one). */
+export function subscribeSignedIn(cb: (signedIn: boolean) => void): () => void {
+  if (!isFirebaseConfigured) return () => {};
+  return onAuthStateChanged(auth(), (u) => cb(!!u));
+}
+
+const LAST_UID_KEY = "auth.lastUid";
+const signInCbs = new Set<() => void>();
+const signOutCbs = new Set<() => void>();
+/** Runs after a sign-in during this session (not the restore at launch). */
+export function onSignedIn(cb: () => void): () => void {
+  signInCbs.add(cb);
+  return () => { signInCbs.delete(cb); };
+}
+export function onSignedOut(cb: () => void): () => void {
+  signOutCbs.add(cb);
+  return () => { signOutCbs.delete(cb); };
+}
+let watching = false;
+/**
+ * Logs every auth change, so the next unexplained sign-out can be traced.
+ * The last uid is persisted: a launch that restores no user although the
+ * last session had one lost its session without the Settings button.
+ */
+export function watchAuth(): void {
+  if (watching || !isFirebaseConfigured) return;
+  watching = true;
+  let prev: string | null | undefined; // undefined until the launch restore
+  onAuthStateChanged(auth(), async (u) => {
+    const uid = u?.uid ?? null;
+    const was = prev;
+    prev = uid;
+    const tag = (x: string) => x.slice(0, 6);
+    if (was === undefined) {
+      let last: string | null = null;
+      try { last = await AsyncStorage.getItem(LAST_UID_KEY); } catch {}
+      if (uid) logEvent(`auth: restored signed in uid=${tag(uid)}`);
+      else if (last) logEvent(`auth: restored SIGNED OUT, but the last session was signed in as uid=${tag(last)} and Settings sign-out was not used (session lost or revoked)`);
+      else logEvent("auth: restored signed out");
+      if (uid && uid !== last) AsyncStorage.setItem(LAST_UID_KEY, uid).catch(() => {});
+      return;
+    }
+    if (was === uid) return;
+    if (uid) {
+      logEvent(`auth: signed in uid=${tag(uid)}${was ? ` (replacing uid=${tag(was)})` : ""}`);
+      AsyncStorage.setItem(LAST_UID_KEY, uid).catch(() => {});
+      for (const cb of signInCbs) { try { cb(); } catch {} }
+    } else {
+      const byUser = userSignOut;
+      userSignOut = false;
+      logEvent(`auth: signed OUT uid=${tag(was ?? "")} ${byUser ? "by the user (Settings)" : "NOT by the user (token revoked/expired or SDK cleared it)"}`);
+      if (byUser) AsyncStorage.removeItem(LAST_UID_KEY).catch(() => {});
+      for (const cb of signOutCbs) { try { cb(); } catch {} }
+    }
+  });
 }
 
 async function ensureSignedIn(): Promise<void> {

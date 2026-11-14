@@ -48,6 +48,7 @@ import { logEvent } from "../log";
 import { SEGMENT_DIR } from "../recover";
 import { isPlayable } from "../mp4";
 import { isCanonical, mergeAudioSegments } from "../cloud";
+import SignedOutBanner from "../components/SignedOutBanner";
 import { alwaysPrivate } from "../placement";
 import { capturePlace } from "../place";
 import type { Place } from "../place";
@@ -1771,6 +1772,7 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
   return (
     <ScrollView contentContainerStyle={styles.container}>
       <Text style={styles.title}>Record</Text>
+      <SignedOutBanner />
 
       {!isRecording ? (
         <View style={styles.presetRow}>

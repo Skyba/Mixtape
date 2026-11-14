@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { registerUploadTask } from "./src/background";
 import { replayOutbox } from "./src/outbox";
-import { isCanonical, startListener, pullTranscripts, flushUploads } from "./src/cloud";
+import { isCanonical, startListener, stopListener, pullTranscripts, flushUploads } from "./src/cloud";
 import { View, Text } from "react-native";
 import { runLocalMigration } from "./src/localMigration";
 import { detectLayout } from "./src/recordings";
@@ -35,7 +35,7 @@ import {
   retryPendingTranscriptions,
 } from "./src/recordingFlow";
 import { logEvent, getLogText } from "./src/log";
-import { uploadDebugLog, authReady } from "./src/firebase";
+import { uploadDebugLog, authReady, watchAuth, onSignedIn, onSignedOut } from "./src/firebase";
 import { getSettings } from "./src/storage";
 import { Recording } from "./src/types";
 
@@ -123,6 +123,21 @@ async function savePendingTake(settings: any) {
   }
 }
 
+/**
+ * One sync at a time: launch, foreground and sign-in each wait for the one
+ * running, so two of them never upload or migrate side by side. A kind
+ * already waiting is not queued a second time.
+ */
+let syncChain: Promise<void> = Promise.resolve();
+const waitingSyncs = new Set<string>();
+function queueSync(kind: string, job: () => Promise<void>): void {
+  if (waitingSyncs.has(kind)) return;
+  waitingSyncs.add(kind);
+  syncChain = syncChain
+    .then(() => { waitingSyncs.delete(kind); return job(); })
+    .catch((e) => { logEvent(`${kind} sync failed ${String(e?.message ?? e)}`); });
+}
+
 export default function App() {
   // Explicitly load the icon font — under the New Architecture @expo/vector-icons
   // doesn't always auto-register it, which shows icons as blank squares.
@@ -150,7 +165,8 @@ export default function App() {
     // Lets Android finish a stopped recording's upload without the app being
     // opened: a take stopped on cellular used to wait days for a launch.
     registerUploadTask();
-    getSettings().then(async (s) => {
+    watchAuth();
+    queueSync("launch", () => getSettings().then(async (s) => {
       // Auth restores from storage asynchronously — without this the recovery
       // jobs below all read "signed out" and take their offline path, which
       // re-transcribes on-device what the backend already did in the cloud.
@@ -184,40 +200,51 @@ export default function App() {
       try {
         await uploadDebugLog(await getLogText()); // make latest logs pullable
       } catch {}
+    }));
+
+    // The foreground and sign-in sync. Sign-in also finishes merges and
+    // pushes the log, as a launch does: nothing else would until the next one.
+    const resync = (full: boolean) => getSettings().then(async (s) => {
+      await authReady();
+      if (await isCanonical()) {
+        // Discovered after a legacy start: close the UI again while the
+        // local move runs, so nothing writes the old layout meanwhile.
+        if (!(await detectLayout())) {
+          // Closing the UI unmounts the record screen, which would end a
+          // running take. The move waits for the next foreground instead.
+          if (isRecordingInProgress()) return;
+          setStorageReady(false);
+        }
+        if (!(await runLocalMigration().catch(() => false))) { setStorageMsg("Some recordings could not be moved. Export the log from Settings."); return; }
+        setStorageReady(true);
+        startListener();
+        await flushUploads(await canUploadNow(s)).catch(() => {});
+        await replayOutbox().catch(() => {});
+        if (full) retryPendingMerges(s);
+        pullTranscripts();
+      } else {
+        await replayOutbox().catch(() => {});
+        await reconcileFromCloud().catch(() => {});
+        flushPendingUploads(s);
+        if (full) retryPendingMerges(s);
+        pullCloudTranscripts(s);
+        retryPendingTranscriptions(s);
+      }
+      if (full) { try { await uploadDebugLog(await getLogText()); } catch {} }
     });
+
+    // A sign-in mid-session used to sync nothing until the next launch or
+    // foreground: a take recorded signed out stayed "upload pending". The
+    // listener is per uid, so it restarts for the account now signed in.
+    const offIn = onSignedIn(() => { stopListener(); queueSync("sign-in", () => resync(true)); });
+    const offOut = onSignedOut(() => stopListener());
 
     // Also recover on every foreground — a transcription killed in the
     // background otherwise stays stuck until the next cold launch.
     const sub = AppState.addEventListener("change", (next) => {
-      if (next === "active") {
-        getSettings().then(async (s) => {
-          await authReady();
-          if (await isCanonical()) {
-            // Discovered after a legacy start: close the UI again while the
-            // local move runs, so nothing writes the old layout meanwhile.
-            if (!(await detectLayout())) {
-              // Closing the UI unmounts the record screen, which would end a
-              // running take. The move waits for the next foreground instead.
-              if (isRecordingInProgress()) return;
-              setStorageReady(false);
-            }
-            if (!(await runLocalMigration().catch(() => false))) { setStorageMsg("Some recordings could not be moved. Export the log from Settings."); return; }
-            setStorageReady(true);
-            startListener();
-            await flushUploads(await canUploadNow(s)).catch(() => {});
-            await replayOutbox().catch(() => {});
-            pullTranscripts();
-            return;
-          }
-          await replayOutbox().catch(() => {});
-          await reconcileFromCloud().catch(() => {});
-          flushPendingUploads(s);
-          pullCloudTranscripts(s);
-          retryPendingTranscriptions(s);
-        });
-      }
+      if (next === "active") queueSync("foreground", () => resync(false));
     });
-    return () => sub.remove();
+    return () => { sub.remove(); offIn(); offOut(); };
   }, []);
 
   if (!fontReady) return null;

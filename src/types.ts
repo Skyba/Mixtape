@@ -80,6 +80,8 @@ export type Recording = {
   transcriptLocalRev?: number;
   /** v2: the server document exists (createRecording acknowledged). */
   remoteCreated?: boolean;
+  /** The local transcript was made on the phone; the server's first run replaces it. */
+  deviceTranscript?: boolean;
   /** v2: an audio object with other bytes already owns this id. */
   audioConflict?: boolean;
   /**

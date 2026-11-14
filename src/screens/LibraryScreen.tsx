@@ -16,21 +16,20 @@ import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { Ionicons } from "@expo/vector-icons";
 import {
   listRecordings,
-  deleteRecording,
   moveToFolder,
 } from "../recordings";
 import {
   isFirebaseConfigured,
   isSignedIn,
-  subscribeAuth,
   listRemote,
   fetchRemoteMeta,
   deleteRemoteRecording,
   uploadRecording,
 } from "../firebase";
-import { flushPendingUploads, retryPendingMerges } from "../recordingFlow";
+import { flushPendingUploads, retryPendingMerges, deleteEverywhere } from "../recordingFlow";
+import SignedOutBanner from "../components/SignedOutBanner";
 import { writeMeta, commitMeta } from "../recordings";
-import { isCanonical, isCanonicalSync, deleteRemote, flushUploads, onCloudChange } from "../cloud";
+import { isCanonical, isCanonicalSync, flushUploads, onCloudChange } from "../cloud";
 import { canUploadNow } from "../network";
 import { pushMeta, recordEdit, sendEdits } from "../outbox";
 import { iconOf, useFolderIcons } from "../folderIcons";
@@ -50,7 +49,6 @@ export default function LibraryScreen() {
   const [remote, setRemote] = useState<Recording[]>([]);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
-  const [authEmail, setAuthEmail] = useState<string | null>(null);
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [folderFilter, setFolderFilter] = useState<string | null>(null);
@@ -64,7 +62,6 @@ export default function LibraryScreen() {
   const [moveFor, setMoveFor] = useState<Recording | null>(null);
   const insets = useSafeAreaInsets();
 
-  useEffect(() => subscribeAuth(setAuthEmail), []);
   // The listener rewrites sidecars under us; redraw when it does.
   useEffect(() => onCloudChange(() => { load(); }), []);
 
@@ -133,12 +130,7 @@ export default function LibraryScreen() {
           onPress: async () => {
             setMsg("Deleting…");
             try {
-              if (isFirebaseConfigured && isSignedIn()) {
-                // Server first under canonical: the tombstone is the record.
-                if (await isCanonical()) await deleteRemote(rec.id);
-                else await deleteRemoteRecording(rec).catch(() => {});
-              }
-              if (!isRemoteOnly) await deleteRecording(rec);
+              await deleteEverywhere(rec, isRemoteOnly);
               setMsg("Deleted.");
             } catch (e: any) {
               setMsg("Delete failed: " + String(e?.message ?? e));
@@ -181,17 +173,18 @@ export default function LibraryScreen() {
           style: "destructive",
           onPress: async () => {
             setMsg(`Deleting ${targets.length}…`);
+            let done = 0;
+            let why = "";
             for (const r of targets) {
               const isRemoteOnly = !local.some((l) => l.id === r.id);
               try {
-                if (isFirebaseConfigured && isSignedIn()) {
-                  if (await isCanonical()) await deleteRemote(r.id);
-                  else await deleteRemoteRecording(r).catch(() => {});
-                }
-                if (!isRemoteOnly) await deleteRecording(r);
-              } catch {}
+                await deleteEverywhere(r, isRemoteOnly);
+                done++;
+              } catch (e: any) {
+                why = String(e?.message ?? e);
+              }
             }
-            setMsg(`Deleted ${targets.length}.`);
+            setMsg(done === targets.length ? `Deleted ${done}.` : `Deleted ${done} of ${targets.length}. ${why}`);
             exitSelect();
             load();
           },
@@ -340,17 +333,7 @@ export default function LibraryScreen() {
           )}
         </View>
       </View>
-      {isFirebaseConfigured && !authEmail ? (
-        <TouchableOpacity
-          style={styles.signedOut}
-          onPress={() => navigation.navigate("Login")}
-        >
-          <Text style={styles.signedOutTxt}>
-            ☁ Signed out — recordings stay on this phone.
-          </Text>
-          <Text style={styles.signedOutCta}>Tap to sign in →</Text>
-        </TouchableOpacity>
-      ) : null}
+      <SignedOutBanner />
       {msg ? <Text style={styles.msg}>{msg}</Text> : null}
       {hasAny && !selectMode ? (
         <View style={styles.filterRow}>
@@ -656,19 +639,6 @@ const styles = StyleSheet.create({
   sortChipOn: { backgroundColor: "#3b82f6" },
   sortChipTxt: { color: "#9aa0a6", fontSize: 13, fontWeight: "600" },
   sortChipTxtOn: { color: "#fff" },
-  signedOut: {
-    backgroundColor: "#3a2f12",
-    padding: 12,
-    borderRadius: 8,
-    marginTop: 12,
-  },
-  signedOutTxt: { color: "#fbbf24", fontSize: 12, lineHeight: 17 },
-  signedOutCta: {
-    color: "#fbbf24",
-    fontSize: 13,
-    fontWeight: "700",
-    marginTop: 6,
-  },
   section: {
     color: "#6b7280",
     fontSize: 13,

@@ -41,7 +41,6 @@ import {
   readAaiJson,
   writeMeta,
   moveToFolder,
-  deleteRecording,
   listRecordings,
   ROOT,
 } from "../recordings";
@@ -56,8 +55,8 @@ import {
   unpublishShare,
   shareUrl,
 } from "../firebase";
-import { transcribeExisting } from "../recordingFlow";
-import { isCanonical, deleteRemote, onCloudChange, getPeople, Person, updateShareNames } from "../cloud";
+import { transcribeExisting, deleteEverywhere, isPlainError } from "../recordingFlow";
+import { isCanonical, onCloudChange, getPeople, Person, updateShareNames } from "../cloud";
 import { readMeta, commitMeta } from "../recordings";
 import { remoteCanonicalPath } from "../firebase";
 import { pushMeta, recordEdit, sendEdits } from "../outbox";
@@ -468,8 +467,13 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
       const updated = await transcribeExisting(target, settings);
       setRec(updated);
       setTranscript(await readTranscript(updated));
+      if ((await isCanonical()) && updated.uploadStatus === "pending" && !updated.mergedInCloud) {
+        Alert.alert("Not uploaded yet", updated.mergePending
+          ? "Its audio is still being joined. The server transcribes it once that finishes."
+          : "No connection, or uploads aren't allowed on this network (Settings). It uploads by itself when it can, and the server then transcribes it with speakers.");
+      }
     } catch (e: any) {
-      Alert.alert("Transcription failed", String(e?.message ?? e));
+      Alert.alert(isPlainError(e) ? "Can't transcribe yet" : "Transcription failed", String(e?.message ?? e));
     }
     setBusy("");
   }
@@ -710,11 +714,12 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
         text: "Delete",
         style: "destructive",
         onPress: async () => {
-          if (isFirebaseConfigured && isSignedIn()) {
-            if (await isCanonical()) await deleteRemote(rec.id);
-            else await deleteRemoteRecording(rec).catch(() => {});
+          try {
+            await deleteEverywhere(rec);
+          } catch (e: any) {
+            Alert.alert("Not deleted", String(e?.message ?? e));
+            return;
           }
-          await deleteRecording(rec);
           navigation.goBack();
         },
       },
