@@ -100,6 +100,14 @@ export type Recording = {
   speakerKeys?: string[];
   /** v2: a server operation sent but not yet acknowledged (re-transcribe). */
   pendingOp?: string;
+  /** v2: the server lost the answer to its AssemblyAI submit ("stuck"); the job may still be running there. */
+  transcriptStuck?: boolean;
+  /** v2: why the server's last transcription attempt failed (AssemblyAI's words, raw). */
+  transcriptError?: string;
+  /** v2: the server refused to create this recording; uploads stop until the owner retries. */
+  syncError?: string;
+  /** Why joining the live segments keeps failing (set by the merge retry). */
+  mergeError?: string;
   language: string;
   /** What the server's auto-detection found; `language` stays the owner's pick. */
   detectedLanguage?: string;

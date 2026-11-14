@@ -18,6 +18,7 @@ import {
   isSignedIn,
 } from "../firebase";
 import { firebaseConfig } from "../../firebaseConfig";
+import { friendlyError } from "../errors";
 
 const SCOPES = [
   { key: "read:meta", label: "Metadata" },
@@ -70,7 +71,7 @@ export default function ApiKeysScreen() {
       setNewKey(key);
       await load();
     } catch (e: any) {
-      Alert.alert("Couldn't create key", String(e?.message ?? e));
+      Alert.alert("Couldn't create key", friendlyError(e));
     }
     setBusy(false);
   }
@@ -82,7 +83,11 @@ export default function ApiKeysScreen() {
         text: "Revoke",
         style: "destructive",
         onPress: async () => {
-          await revokeApiKey(k.id);
+          try {
+            await revokeApiKey(k.id);
+          } catch (e: any) {
+            Alert.alert("Key not revoked", `${friendlyError(e)} The key still works until this succeeds.`);
+          }
           load();
         },
       },

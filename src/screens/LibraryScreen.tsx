@@ -38,6 +38,7 @@ import { isGreen, touch, adopt, changedKeys, trustOf, TRUST_COLOR, type Trust } 
 import { fmtWhen, fmtLength } from "../when";
 import { enqueue, replayOutbox } from "../outbox";
 import { getSettings } from "../storage";
+import { friendlyError } from "../errors";
 import { INBOX, Recording } from "../types";
 import type { RootStackParamList } from "../../App";
 
@@ -108,10 +109,17 @@ export default function LibraryScreen() {
     }
     setMsg("Syncing…");
     const s = await getSettings();
-    const n = (await isCanonical()) ? await flushUploads(await canUploadNow(s)) : await flushPendingUploads(s);
+    const allowed = await canUploadNow(s);
+    const n = (await isCanonical()) ? await flushUploads(allowed) : await flushPendingUploads(s);
     const merged = await retryPendingMerges(s);
+    // Say what did not go up, and why when it is known.
+    const left = (await listRecordings()).filter((r) => r.uploadStatus === "pending" || r.mergePending);
+    const refused = left.filter((r) => r.syncError).length;
     setMsg(
-      `Uploaded ${n} pending` + (merged ? ` · recovered ${merged} audio` : "")
+      `Uploaded ${n}` + (merged ? ` · recovered ${merged} audio` : "") +
+      (left.length
+        ? ` · ${left.length} still waiting` + (!allowed ? " (uploads wait for Wi-Fi: see Settings)" : refused ? ` (${refused} refused by the cloud: open it to see why)` : " (no connection, or still joining: tried again by itself)")
+        : "")
     );
     load();
   }
@@ -133,7 +141,7 @@ export default function LibraryScreen() {
               await deleteEverywhere(rec, isRemoteOnly);
               setMsg("Deleted.");
             } catch (e: any) {
-              setMsg("Delete failed: " + String(e?.message ?? e));
+              setMsg("Not deleted: " + friendlyError(e));
             }
             load();
           },
@@ -181,7 +189,7 @@ export default function LibraryScreen() {
                 await deleteEverywhere(r, isRemoteOnly);
                 done++;
               } catch (e: any) {
-                why = String(e?.message ?? e);
+                why = friendlyError(e);
               }
             }
             setMsg(done === targets.length ? `Deleted ${done}.` : `Deleted ${done} of ${targets.length}. ${why}`);
@@ -239,7 +247,7 @@ export default function LibraryScreen() {
       const moved = await moveFolderSynced(r, f);
       setMsg(`Moved to ${f}.`);
     } catch (e: any) {
-      setMsg("Move failed: " + String(e?.message ?? e));
+      setMsg("Move failed: " + friendlyError(e));
     }
     load();
   }
@@ -279,13 +287,15 @@ export default function LibraryScreen() {
           text: f,
           onPress: async () => {
             setMsg("Moving…");
+            let moved = 0;
+            let why = "";
             for (const r of localTargets) {
               try {
-                if (r.folder === f) continue;
-                await moveFolderSynced(r, f);
-              } catch {}
+                if (r.folder !== f) await moveFolderSynced(r, f);
+                moved++;
+              } catch (e: any) { why = friendlyError(e); }
             }
-            setMsg(`Moved ${localTargets.length}.`);
+            setMsg(moved === localTargets.length ? `Moved ${moved}.` : `Moved ${moved} of ${localTargets.length}. ${why}`);
             exitSelect();
             load();
           },
@@ -491,6 +501,9 @@ function syncInfo(
   remote?: boolean
 ): { label: string; color: string } {
   if (remote) return { label: "Cloud", color: "#60a5fa" };
+  // A conflict or a refusal is not a phone-only recording: say so in red.
+  if (rec.audioConflict) return { label: "Conflict", color: "#f87171" };
+  if (rec.syncError) return { label: "Refused", color: "#f87171" };
   if (rec.uploadStatus === "uploaded") return { label: "Synced", color: "#4ade80" };
   if (!isFirebaseConfigured || rec.uploadStatus === "skipped")
     return { label: "Phone", color: "#6b7280" };
@@ -528,9 +541,9 @@ function Row({
   const title = rec.topic || split.title;
   const trust = remote ? "grey" : trustOf(rec);
   const status = [
-    rec.mergePending ? "finishing audio" : "",
+    rec.mergePending ? "finishing audio" : rec.mergeLocalPending ? "downloading full audio" : "",
     rec.transcriptStatus === "pending" || rec.transcriptStatus === "processing" ? "transcribing" : "",
-    rec.transcriptStatus === "error" ? "transcription failed" : "",
+    rec.transcriptStatus === "error" ? (rec.transcriptStuck ? "checking with AssemblyAI" : "transcription failed") : "",
     !remote && rec.uploadStatus === "pending" ? "not uploaded" : "",
     remote ? "cloud only" : "",
   ].filter(Boolean).join(" · ");

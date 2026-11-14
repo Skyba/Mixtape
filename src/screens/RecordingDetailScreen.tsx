@@ -55,8 +55,10 @@ import {
   unpublishShare,
   shareUrl,
 } from "../firebase";
-import { transcribeExisting, deleteEverywhere, isPlainError } from "../recordingFlow";
-import { isCanonical, onCloudChange, getPeople, Person, updateShareNames } from "../cloud";
+import { transcribeExisting, deleteEverywhere, isPlainError, retryPendingMerges } from "../recordingFlow";
+import { isCanonical, onCloudChange, getPeople, Person, updateShareNames, flushUploads } from "../cloud";
+import { friendlyError, transcriptionFailure, isPermanentRefusal } from "../errors";
+import { canUploadNow } from "../network";
 import { readMeta, commitMeta } from "../recordings";
 import { remoteCanonicalPath } from "../firebase";
 import { pushMeta, recordEdit, sendEdits } from "../outbox";
@@ -142,10 +144,12 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
   useEffect(() => {
     (async () => {
       const local = await FileSystem.getInfoAsync(audioPath(rec)).catch(() => ({ exists: false }));
-      if (local.exists) return setClipSource(audioPath(rec));
+      // Joined in the cloud while the phone still holds the first segment:
+      // play the whole recording from the cloud.
+      if (local.exists && !rec.mergeLocalPending) return setClipSource(audioPath(rec));
       try { setClipSource(await downloadUrlForPath(remoteCanonicalPath(rec.id, "audio.m4a"))); } catch { setClipSource(null); }
     })();
-  }, [rec.id, isRemote]);
+  }, [rec.id, isRemote, !!rec.mergeLocalPending]);
   // One player for the play bar, the voice lanes and the transcript, so all
   // three show the same position.
   const player = useAudioPlayer(clipSource, { updateInterval: 200 });
@@ -157,9 +161,19 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
   // A re-run that failed leaves the published transcript current: it stays
   // usable, with a note, instead of disappearing behind "error".
   const failedRerun = rec.transcriptStatus === "error" && !!rec.transcriptRevision;
-  const done = rec.transcriptStatus === "done" || failedRerun;
   const pending =
     rec.transcriptStatus === "pending" || rec.transcriptStatus === "processing";
+  // So does a re-run in progress: the transcript from before stays on screen.
+  const rerunning = pending && !!rec.transcriptRevision && isLayoutV2();
+  const done = rec.transcriptStatus === "done" || failedRerun || rerunning;
+  // "stuck": the server lost AssemblyAI's answer; the job may still run there.
+  const stuck = rec.transcriptStatus === "error" && !!rec.transcriptStuck;
+  const failure = rec.transcriptStatus === "error" && !stuck ? transcriptionFailure(rec.transcriptError) : null;
+  const canRetry = !failure || failure.retry;
+  // The phone's file is only the first segment until the join lands here.
+  const partialAudio = !!rec.mergePending || !!rec.mergeLocalPending;
+  // Deleted on another device while open: leave instead of failing every action.
+  const deleting = useRef(false);
   // Edits the server refused: the phone shows them, the cloud does not have them.
   const [refused, setRefused] = useState<{ fields: string[]; reason: string }[]>([]);
   useEffect(() => {
@@ -213,9 +227,19 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
     }
     setLoadedRev(isLayoutV2() ? (r.transcriptLocalRev ?? 0) : (r.transcriptRevision ?? 0));
   }
+  function leaveDeleted() {
+    if (deleting.current) return;
+    deleting.current = true;
+    Alert.alert("Recording deleted", "It was deleted on another device, so it is gone from this phone too.");
+    navigation.goBack();
+  }
   useEffect(() => onCloudChange(async () => {
     const cur = await readMeta(rec.id).catch(() => null);
-    if (!cur) return;
+    if (!cur) {
+      // Gone means the folder is gone, not one unreadable read.
+      const dir = await FileSystem.getInfoAsync(idDir(rec)).catch(() => ({ exists: true }));
+      return isLayoutV2() && !dir.exists ? leaveDeleted() : undefined;
+    }
     if (!isRemote) await loadPair(cur);
     setRec(cur);
   }), [rec.id, isRemote]);
@@ -234,12 +258,36 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
     return cur;
   }
 
+  /** Checked before a naming edit is queued: once queued, a label made on the
+   *  old transcript would be sent, and refused, whatever the screen says. */
+  async function transcriptMoved(): Promise<boolean> {
+    if (!isLayoutV2()) return false;
+    const cur = await readMeta(rec.id).catch(() => null);
+    if (!cur) { leaveDeleted(); return true; }
+    if ((cur.transcriptLocalRev ?? 0) === loadedRev && (!cur.transcriptRevision || cur.transcriptRevision === loadedRev)) return false;
+    Alert.alert("New transcript arrived", "Nothing was saved. Name the voices on the new one once it shows.");
+    return true;
+  }
+
   async function downloadFromCloud() {
     setBusy("Downloading…");
     if (await isCanonical()) {
-      await FileSystem.makeDirectoryAsync(idDir(rec), { intermediates: true });
-      await downloadRemoteFile(remoteCanonicalPath(rec.id, "audio.m4a"), audioPath(rec));
-      setIsRemote(false);
+      // Into a temporary file, renamed only once complete: a partial file at
+      // the audio path would pass for the recording on the next open.
+      const part = `${FileSystem.cacheDirectory}dl_${rec.id.replace(/[^0-9A-Za-z]/g, "")}.m4a`;
+      try {
+        await FileSystem.makeDirectoryAsync(idDir(rec), { intermediates: true });
+        const ok = await downloadRemoteFile(remoteCanonicalPath(rec.id, "audio.m4a"), part);
+        const info = await FileSystem.getInfoAsync(part);
+        if (!ok || !info.exists || !info.size) throw new Error("download incomplete");
+        await FileSystem.moveAsync({ from: part, to: audioPath(rec) });
+        setIsRemote(false);
+      } catch {
+        await FileSystem.deleteAsync(part, { idempotent: true }).catch(() => {});
+        Alert.alert("Download failed", isSignedIn()
+          ? "The audio could not be downloaded completely (no connection, or the cloud has no audio for it yet). Nothing was changed on the phone; try again later."
+          : "Sign in (Settings) to download the audio.");
+      }
       setBusy("");
       return;
     }
@@ -281,6 +329,8 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
       Alert.alert("Add your Anthropic key in Settings first");
       return;
     }
+    // Deleted elsewhere: don't pay for a summary that can't be kept.
+    if (isLayoutV2() && !(await readMeta(rec.id).catch(() => null))) return leaveDeleted();
     setSummarizing(true);
     try {
       const out = await summarize(liveText() ?? transcript, prompt, settings);
@@ -288,7 +338,7 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
       const next = await commitMeta(rec, (cur) => ({ ...cur, summary: out }));
       setRec(next);
     } catch (e: any) {
-      Alert.alert("Summary failed", String(e?.message ?? e));
+      Alert.alert("Summary failed", friendlyError(e));
     }
     setSummarizing(false);
   }
@@ -308,6 +358,7 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
       Alert.alert("Private recording", "A private recording can't have a public link. Unlock it first.");
       return;
     }
+    if (revisionBehind) { Alert.alert("New transcript downloading", "Publish once it has arrived, so the link shows the new transcript with its names."); return; }
     setShareBusy(true);
     try {
       const { shareId, url } = await publishShare({ ...rec, speakerMap: liveMap(), language: shownLanguage }, utterances ?? []);
@@ -319,7 +370,7 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
       await Clipboard.setStringAsync(url);
       Alert.alert("Published — link copied", url);
     } catch (e: any) {
-      Alert.alert("Publish failed", String(e?.message ?? e));
+      Alert.alert("Publish failed", friendlyError(e));
     }
     setShareBusy(false);
   }
@@ -328,14 +379,20 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
     if (!rec.shareId) return;
     setShareBusy(true);
     try {
-      await unpublishShare(rec.shareId);
+      // Firestore holds an offline delete until it reaches the server, so the
+      // spinner would spin until then. The link counts as closed only once
+      // the cloud confirms it.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([unpublishShare(rec.shareId), new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("client is offline")), 20000);
+      })]).finally(() => clearTimeout(timer));
       const preview = touch({ ...rec, shareId: undefined }, "shareId");
       await recordEdit(preview, { shareId: null });
       const next = await commitMeta(rec, (cur) => adopt(cur, preview, ["shareId"]));
       setRec(next);
       await sendEdits(next);
     } catch (e: any) {
-      Alert.alert("Unpublish failed", String(e?.message ?? e));
+      Alert.alert("Not unpublished", `${friendlyError(e)} The link is still public until this succeeds.`);
     }
     setShareBusy(false);
   }
@@ -370,6 +427,7 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
     const patch: Record<string, unknown> = { [`speakerLabels.${letter}`]: preview.speakerLabels?.[letter] ?? null };
     if (preview.speakerId !== rec.speakerId) patch.speakerId = preview.speakerId ?? null;
     if (preview.meIncluded !== rec.meIncluded) patch.meIncluded = preview.meIncluded;
+    if (await transcriptMoved()) return;
     await enqueue(preview, patch, stamps, shownRev);
     const keys = changedKeys(rec, preview);
     let next: Recording;
@@ -430,6 +488,7 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
     if (preview.speakerId !== rec.speakerId) patch.speakerId = preview.speakerId ?? null;
     if (preview.meIncluded !== rec.meIncluded) patch.meIncluded = preview.meIncluded;
     if (clearFlag) patch.reviewFlag = null;
+    if (await transcriptMoved()) return;
     await enqueue(preview, patch, preview.fieldsUpdatedAt ?? {}, shownRev);
     const keys = changedKeys(rec, preview);
     try {
@@ -453,7 +512,33 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
       Alert.alert("File not found", "Download it from cloud first.");
       return;
     }
-    await Sharing.shareAsync(uri);
+    try { await Sharing.shareAsync(uri); } catch (e: any) { Alert.alert("Share failed", friendlyError(e)); }
+  }
+
+  function shareAudio() {
+    if (partialAudio) {
+      Alert.alert("Audio not complete yet", rec.mergeLocalPending
+        ? "The full recording is in the cloud, but this phone still has only its first part. Share it once the full audio has downloaded (open the Library and tap Sync)."
+        : "The parts of this recording are still being joined; this phone has only the first part. Share it once the audio is finished.");
+      return;
+    }
+    shareFile(audioPath(rec));
+  }
+
+  /** Waits for this recording's queued edits to reach the server: a run
+   *  started before them would pay for one with the old settings. */
+  async function editsSent(): Promise<boolean> {
+    await replayOutbox().catch(() => {});
+    const q = await outboxStatus(rec.id);
+    if (q.stuck) {
+      Alert.alert("Not saved in the cloud", "The cloud refused an edit to this recording (shown at the top), so a new run would use the old settings. Discard it or send it again first.");
+      return false;
+    }
+    if (q.pending) {
+      Alert.alert("Not sent yet", "The change is saved on the phone but has not reached the cloud, so a new run would use the old settings. Try again once you are online.");
+      return false;
+    }
+    return true;
   }
 
   async function doTranscribe(target: Recording = rec) {
@@ -473,7 +558,7 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
           : "No connection, or uploads aren't allowed on this network (Settings). It uploads by itself when it can, and the server then transcribes it with speakers.");
       }
     } catch (e: any) {
-      Alert.alert(isPlainError(e) ? "Can't transcribe yet" : "Transcription failed", String(e?.message ?? e));
+      Alert.alert(isPlainError(e) ? "Can't transcribe yet" : "Transcription not started", friendlyError(e));
     }
     setBusy("");
   }
@@ -482,28 +567,17 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
    *  over. A re-run supersedes the job in flight. */
   async function restartWithSpeakers(names: (string | null)[]) {
     setRespeak(null);
-    await saveSpeakers(names);
-    await replayOutbox().catch(() => {});
+    if (!(await saveSpeakers(names))) return;
     // Only this recording's edits matter here; another recording's unsent
     // edit says nothing about this one.
-    const q = await outboxStatus(rec.id);
-    if (q.stuck) {
-      Alert.alert("Not saved in the cloud", "The cloud refused an edit to this recording (shown at the top), so restarting now would use the old count. Send it again or undo it first.");
-      return;
-    }
-    if (q.pending) {
-      // Restarting now would re-run with the old count, and an edit that
-      // lands after the job has finished does not restart anything by itself.
-      Alert.alert("Not sent yet", "The new speaker count is saved on the phone but has not reached the cloud. Restart again once you are online.");
-      return;
-    }
+    if (!(await editsSent())) return;
     const now = (await readMeta(rec.id).catch(() => null)) ?? rec;
     try {
       setRec(await transcribeExisting(now, await getSettings()));
     } catch (e: any) {
       // Audio still uploading: the job has not started and will pick the new
       // count up when it does.
-      if (!/no audio/i.test(String(e?.message ?? e))) Alert.alert("Restart failed", String(e?.message ?? e));
+      if (!/no audio/i.test(String(e?.message ?? e))) Alert.alert("Restart failed", friendlyError(e));
     }
   }
 
@@ -571,7 +645,7 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
     if (pending) {
       Alert.alert("Language changed", `Restart the transcription in ${language === "Auto" ? "auto-detect" : language}?`, [
         { text: "Let it finish", style: "cancel" },
-        { text: "Restart now", onPress: () => doTranscribe(next) },
+        { text: "Restart now", onPress: async () => { if (await editsSent()) doTranscribe(next); } },
       ]);
     } else if (rec.transcriptStatus === "done") {
       Alert.alert(
@@ -581,7 +655,7 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
         }?`,
         [
           { text: "Later", style: "cancel" },
-          { text: "Transcribe again", onPress: () => doTranscribe(next) },
+          { text: "Transcribe again", onPress: async () => { if (await editsSent()) doTranscribe(next); } },
         ]
       );
     }
@@ -604,7 +678,7 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
    * names. The rename now carries through the map by position, re-renders the
    * stored transcript, and pushes both to the cloud.
    */
-  async function saveSpeakers(names: (string | null)[]) {
+  async function saveSpeakers(names: (string | null)[]): Promise<boolean> {
     const speakers = toSpeakers(names);
     const renamed: Record<string, string> = {};
     rec.speakers.forEach((old, i) => {
@@ -628,6 +702,7 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
         patch[`speakerLabels.${l}`] = next.speakerLabels?.[l] ?? null;
       }
     }
+    if (await transcriptMoved()) return false;
     await recordEdit(next, patch, shownRev);
     const preview = next;
     const keys = changedKeys(rec, preview);
@@ -635,7 +710,7 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
       next = await commitMeta(rec, (cur) => ({ ...adopt(sameRev(cur), preview, keys), speakerMap: nextMap }));
     } catch {
       Alert.alert("New transcript arrived", "Rename speakers again on the new one.");
-      return;
+      return false;
     }
     setRec(next);
     shareNames(next);
@@ -647,6 +722,7 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
       await writeTranscript({ ...next, transcriptLocalRev: loadedRev }, text);
     }
     await sendEdits(next);
+    return true;
   }
 
   /** Takes the name off a voice (it goes back to "Speaker X"). Taking your
@@ -669,6 +745,7 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
         patch.meIncluded = null;
       }
     }
+    if (await transcriptMoved()) return;
     await recordEdit(preview, patch, shownRev);
     let next: Recording;
     try {
@@ -699,7 +776,30 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
     const next = await commitMeta(rec, (cur) => adopt(cur, preview, ["speakers"]));
     setRec(next);
     await sendEdits(next);
+    if (!(await editsSent())) return;
     await doTranscribe(next);
+  }
+
+  async function retryMerge() {
+    setBusy("Joining the audio…");
+    try { await retryPendingMerges(await getSettings()); } catch {}
+    const cur = await readMeta(rec.id).catch(() => null);
+    setBusy("");
+    if (!cur) return leaveDeleted();
+    setRec(cur);
+    if (cur.mergePending) Alert.alert("Not joined yet", cur.mergeError
+      ? `${friendlyError({ message: cur.mergeError })} The parts are kept on this phone.`
+      : "It is tried again by itself when the app opens or syncs. The parts are kept on this phone.");
+  }
+
+  async function retrySync() {
+    const cur = await commitMeta(rec, (c) => ({ ...c, syncError: undefined }));
+    setRec(cur);
+    const s = await getSettings();
+    await flushUploads(await canUploadNow(s)).catch(() => 0);
+    const after = await readMeta(rec.id).catch(() => null);
+    if (after) setRec(after);
+    if (after?.syncError) Alert.alert("Still refused", friendlyError({ message: after.syncError }));
   }
 
   /** Accepting the suggested folder files it there and clears the suggestion. */
@@ -714,10 +814,12 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
         text: "Delete",
         style: "destructive",
         onPress: async () => {
+          deleting.current = true;
           try {
             await deleteEverywhere(rec);
           } catch (e: any) {
-            Alert.alert("Not deleted", String(e?.message ?? e));
+            deleting.current = false;
+            Alert.alert("Not deleted", friendlyError(e));
             return;
           }
           navigation.goBack();
@@ -743,26 +845,72 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
       </Text>
       {!done || rec.uploadStatus !== "uploaded" ? (
         <Text style={[styles.meta, { color: pending ? "#fbbf24" : "#9aa0a6" }]}>
-          {[done ? "" : pending ? "Transcribing…" : rec.transcriptStatus === "error" ? "Transcription failed" : "No transcript", rec.uploadStatus === "uploaded" ? "" : `upload ${rec.uploadStatus}`].filter(Boolean).join(" · ")}
+          {[done ? "" : pending ? "Transcribing…" : stuck ? "Checking with AssemblyAI" : rec.transcriptStatus === "error" ? "Transcription failed" : "No transcript",
+            rec.uploadStatus === "uploaded" && !rec.audioConflict ? "" : rec.audioConflict ? "cloud has other audio" : rec.syncError ? "upload refused" : rec.uploadStatus === "pending" ? "not uploaded yet" : "on this phone only"].filter(Boolean).join(" · ")}
         </Text>
       ) : null}
-      {failedRerun ? (
-        <Text style={[styles.meta, { color: "#fbbf24" }]}>The last re-run failed; this is the transcript from before it.</Text>
+      {rerunning ? (
+        <Text style={[styles.meta, { color: "#fbbf24" }]}>Transcribing again. This is the transcript from before until the new one arrives.</Text>
+      ) : null}
+      {stuck ? (
+        <Text style={[styles.meta, { color: "#fbbf24" }]}>The server lost AssemblyAI's answer to this job, so it may still be running there. "Check with AssemblyAI" looks it up: a job found there carries on, and a new (paid) job starts only if AssemblyAI has none.</Text>
+      ) : null}
+      {failure ? (
+        <Text style={[styles.meta, { color: "#f87171" }]}>{failedRerun ? "The last re-run failed; this is the transcript from before it. " : ""}{failure.text}</Text>
+      ) : null}
+      {rec.audioConflict ? (
+        <Text style={[styles.meta, { color: "#f87171" }]}>The cloud already holds different audio under this recording's name, so this phone's audio was not uploaded. Transcripts and links use the cloud's copy. To keep the phone's audio, share it from ⋯ before deleting anything.</Text>
+      ) : null}
+      {rec.syncError ? (
+        <View style={styles.metaCard}>
+          <Text style={[styles.meta, { color: "#f87171" }]}>{`The cloud refused to take this recording, so it is only on this phone. ${friendlyError({ message: rec.syncError })}`}</Text>
+          <View style={styles.actRow}>
+            <TouchableOpacity style={styles.act} onPress={retrySync}>
+              <Text style={styles.actTxt}>Try again</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      ) : null}
+      {partialAudio ? (
+        <View style={styles.metaCard}>
+          <Text style={[styles.meta, { color: "#fbbf24" }]}>
+            {rec.mergeLocalPending
+              ? "The full recording is in the cloud and plays from there; this phone still has only its first part until the download finishes."
+              : "Still joining the parts of this recording. Until then this phone plays and shares only the first part. The parts are kept safe on the phone."}
+          </Text>
+          {rec.mergePending && rec.mergeError ? (
+            <Text style={[styles.meta, { color: "#f87171" }]}>{`Joining keeps failing: ${friendlyError({ message: rec.mergeError })}`}</Text>
+          ) : null}
+          {rec.mergePending ? (
+            <View style={styles.actRow}>
+              <TouchableOpacity style={styles.act} onPress={retryMerge} disabled={!!busy}>
+                <Text style={styles.actTxt}>Retry now</Text>
+              </TouchableOpacity>
+            </View>
+          ) : null}
+        </View>
       ) : null}
       {refused.length ? (
         <View style={styles.metaCard}>
           <Text style={[styles.meta, { color: "#f87171" }]}>
-            {`Not saved in the cloud: the cloud refused ${refused.length === 1 ? "an edit" : `${refused.length} edits`} (${Array.from(new Set(refused.flatMap((x) => x.fields.map((f) => f.replace(/^speakerLabels\./, "voice "))))).join(", ")}). ${refused[0].reason}`}
+            {`Not saved in the cloud: the cloud refused ${refused.length === 1 ? "an edit" : `${refused.length} edits`} (${Array.from(new Set(refused.flatMap((x) => x.fields.map((f) => f.replace(/^speakerLabels\./, "voice "))))).join(", ")}). ${friendlyError({ message: refused[0].reason })}`}
           </Text>
           <View style={styles.actRow}>
-            <TouchableOpacity style={styles.act} onPress={() => retryRefused(rec.id).catch(() => {})}>
-              <Text style={styles.actTxt}>Send again</Text>
-            </TouchableOpacity>
+            {/* Sending again cannot fix a refusal of the edit itself. */}
+            {refused.some((x) => !isPermanentRefusal(x.reason)) ? (
+              <TouchableOpacity style={styles.act} onPress={async () => {
+                await retryRefused(rec.id).catch(() => 0);
+                const left = await refusedEdits(rec.id).catch(() => []);
+                if (left.length) Alert.alert("Still refused", friendlyError({ message: left[0].reason }));
+              }}>
+                <Text style={styles.actTxt}>Send again</Text>
+              </TouchableOpacity>
+            ) : null}
             <TouchableOpacity style={styles.act} onPress={async () => {
               try { await discardRefused(rec.id); const cur = await readMeta(rec.id); if (cur) setRec(cur); }
-              catch (e: any) { Alert.alert("Could not undo", String(e?.message ?? e)); }
+              catch (e: any) { Alert.alert("Could not discard", friendlyError(e)); }
             }}>
-              <Text style={styles.actTxt}>Undo on phone</Text>
+              <Text style={styles.actTxt}>Discard (undo on phone)</Text>
             </TouchableOpacity>
           </View>
         </View>
@@ -856,9 +1004,9 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
             <TouchableOpacity style={[styles.act, !canUseTranscript && styles.actOff]} disabled={!canUseTranscript} onPress={shareText}>
               <Text style={styles.actTxt}>Share text</Text>
             </TouchableOpacity>
-            {!done && !pending ? (
+            {!done && !pending && canRetry ? (
               <TouchableOpacity style={[styles.act, styles.actPrimary]} disabled={!!rec.damaged || !!rec.mergePending} onPress={() => doTranscribe()}>
-                <Text style={styles.actTxt}>{rec.mergePending ? "Finishing audio…" : "Transcribe"}</Text>
+                <Text style={styles.actTxt}>{rec.mergePending ? "Finishing audio…" : stuck ? "Check with AssemblyAI" : "Transcribe"}</Text>
               </TouchableOpacity>
             ) : null}
             <TouchableOpacity style={styles.act} onPress={() => setMenu(true)}>
@@ -941,10 +1089,10 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
         <TouchableOpacity style={styles.sheetBack} activeOpacity={1} onPress={() => setMenu(false)}>
           <View style={[styles.sheet, { paddingBottom: 16 + insets.bottom }]}>
             {[
-              { t: "Share audio (.m4a)", f: () => shareFile(audioPath(rec)) },
+              { t: "Share audio (.m4a)", f: shareAudio },
               canUseTranscript && isFirebaseConfigured && !rec.shareId ? { t: "Publish a public link", f: publish } : null,
               canUseTranscript && isFirebaseConfigured && rec.shareId ? { t: "Update the public link", f: publish } : null,
-              done && !pending && !rec.damaged ? { t: "Re-transcribe", f: () => doTranscribe() } : null,
+              done && !pending && !rec.damaged && canRetry ? { t: stuck ? "Check with AssemblyAI" : "Re-transcribe", f: () => doTranscribe() } : null,
               { t: "Change folder", f: () => setShowPlacement(true) },
               { t: `Language: ${pickedLanguage || (rec.detectedLanguage ? `Auto (${rec.detectedLanguage})` : "Auto")} — change…`, f: () => setLangSheet(true) },
               { t: showDetails ? "Hide job details" : "Show job details", f: () => setShowDetails((v) => !v) },
