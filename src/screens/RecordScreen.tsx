@@ -48,6 +48,7 @@ import { logEvent } from "../log";
 import { SEGMENT_DIR } from "../recover";
 import { isPlayable } from "../mp4";
 import { isCanonical, mergeAudioSegments } from "../cloud";
+import { friendlyError } from "../errors";
 import SignedOutBanner from "../components/SignedOutBanner";
 import { alwaysPrivate } from "../placement";
 import { capturePlace } from "../place";
@@ -1600,7 +1601,7 @@ export default function RecordScreen() {
       setLastRec(rec);
       setSpeakerHist(await getSpeakerHistory());
     } catch (e: any) {
-      setStatus("Failed: " + String(e?.message ?? e));
+      setStatus("Failed: " + friendlyError(e));
     } finally {
       endTake(seq);
     }
@@ -1721,7 +1722,7 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
       );
       setSpeakerHist(await getSpeakerHistory());
     } catch (e: any) {
-      setStatus("Failed: " + String(e?.message ?? e));
+      setStatus("Failed: " + friendlyError(e));
     } finally {
       endTake(seq);
     }
@@ -1820,7 +1821,7 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
       setDiarUtt([]);
       setSpeakerHist(await getSpeakerHistory());
     } catch (e: any) {
-      setStatus("Live save failed: " + String(e?.message ?? e));
+      setStatus("Live save failed: " + friendlyError(e));
     } finally {
       endTake(seq);
     }

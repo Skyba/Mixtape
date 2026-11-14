@@ -108,7 +108,6 @@ export type Recording = {
   syncError?: string;
   /** Phone-only: why the live segments are not joined yet ("waiting" = held
    *  for Wi-Fi or a connection). Cleared when the merge lands. */
-  mergeError?: { kind: "waiting" | "failed"; reason: string; step?: string; code?: string; attempts: number; at: string };
   language: string;
   /** What the server's auto-detection found; `language` stays the owner's pick. */
   detectedLanguage?: string;

@@ -783,10 +783,7 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
 
   async function retryMerge() {
     setBusy("Joining the audio…");
-    // retryMergeNow comes with the capture branch (fix/round2); until that
-    // merge, the general retry.
-    const now = (flow as { retryMergeNow?: (id: string, s: Settings) => Promise<unknown> }).retryMergeNow;
-    try { const s = await getSettings(); await (now ? now(rec.id, s) : retryPendingMerges(s)); } catch {}
+    try { await flow.retryMergeNow(rec.id, await getSettings()); } catch {}
     const cur = await readMeta(rec.id).catch(() => null);
     setBusy("");
     if (!cur) return leaveDeleted();

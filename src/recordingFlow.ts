@@ -43,7 +43,8 @@ import {
 } from "./firebase";
 import { notify } from "./notifications";
 import { clearPending } from "./pendingTake";
-import { isCanonical, createRemote, uploadAudioOnce, retranscribeRemote, mergeAudioSegments, isNotFound, deleteRemote } from "./cloud";
+import { isCanonical, createRemote, uploadAudioOnce, retranscribeRemote, mergeAudioSegments, isNotFound, deleteRemote, beginUpload, endUpload } from "./cloud";
+import { friendlyError } from "./errors";
 import { remoteCanonicalPath } from "./firebase";
 import { logEvent, getLogText } from "./log";
 import { isPlayable } from "./mp4";
@@ -171,6 +172,9 @@ async function tryUpload(
   if (await isCanonical()) {
     // Document first (idempotent), then the audio once. Nothing else goes up:
     // the server owns metadata and transcripts.
+    // One upload per recording at a time: the foreground and background
+    // flushes would otherwise push the same file in parallel.
+    if (!beginUpload(r.id)) return { ...r, uploadStatus: "pending" };
     try {
       if (!r.remoteCreated) await createRemoteOnce(r);
       r = { ...r, remoteCreated: true };
@@ -181,6 +185,8 @@ async function tryUpload(
     } catch (e: any) {
       logEvent(`upload (canonical) ${r.id}: ${String(e?.message ?? e)}`);
       return { ...r, uploadStatus: "pending" };
+    } finally {
+      endUpload(r.id);
     }
   }
   try {
@@ -552,7 +558,7 @@ export async function deleteEverywhere(r: Recording, remoteOnly = false): Promis
       try {
         await deleteRemote(r.id);
       } catch (e: any) {
-        if (!isNotFound(e)) throw PlainError(`Nothing was deleted: the server could not be reached (${String(e?.message ?? e)}). Try again when online.`);
+        if (!isNotFound(e)) throw PlainError(`Nothing was deleted: the server could not be reached (${friendlyError(e)}). Try again when online.`);
       }
     }
   } else if (signed) {
