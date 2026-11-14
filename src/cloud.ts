@@ -150,10 +150,18 @@ export function fromDoc(d: any): Partial<Recording> {
   delete out.audio; delete out.current; delete out.status; delete out.attempts; delete out.ops; delete out.uid; delete out.schema; delete out.migration; delete out.deletedAt; delete out.purge; delete out.shareDirty;
   return out;
 }
+/** The error of the newest failed attempt (fromDoc drops the attempts). */
+function lastAttemptError(d: any): string | undefined {
+  const failed = Object.values(d.attempts ?? {}).filter((a: any) => a && a.state === "failed" && a.error) as any[];
+  failed.sort((a, b) => (b.rev ?? 0) - (a.rev ?? 0) || String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")));
+  return failed[0] ? String(failed[0].error).slice(0, 300) : undefined;
+}
 /** Fields the server owns: copied verbatim, never merged by stamp. */
 function serverOwned(d: any): Partial<Recording> {
   return {
     transcriptStatus: fromDoc(d).transcriptStatus,
+    transcriptStuck: d.status === "stuck" ? true : undefined,
+    transcriptError: d.status === "failed" ? lastAttemptError(d) : undefined,
     transcriptRevision: d.current ? d.current.rev : 0,
     aaiTranscriptId: d.aaiTranscriptId ?? undefined,
     audioDurationSec: d.audioDurationSec ?? undefined,
@@ -192,7 +200,24 @@ export async function createRemote(r: Recording, opId: string): Promise<void> {
  * the server says what it is, and we adopt it only when the checksum proves
  * it is our bytes. No checksum on either side is a conflict, not a pass.
  */
-export async function uploadAudioOnce(r: Recording): Promise<"uploaded" | "adopted" | "conflict"> {
+/**
+ * Recordings whose upload is running somewhere (the save's tryUpload, a
+ * flush): a flush skips them instead of pushing the same file again.
+ */
+export const uploadInFlight = new Set<string>();
+export const beginUpload = (id: string): boolean => { if (uploadInFlight.has(id)) return false; uploadInFlight.add(id); return true; };
+export const endUpload = (id: string): void => { uploadInFlight.delete(id); };
+const uploading = new Map<string, Promise<"uploaded" | "adopted" | "conflict">>();
+export function uploadAudioOnce(r: Recording): Promise<"uploaded" | "adopted" | "conflict"> {
+  // The save, the foreground handler and the background flush can each pick
+  // up the same take: one upload per id, the others wait for its answer.
+  const running = uploading.get(r.id);
+  if (running) return running;
+  const p = doUploadAudio(r).finally(() => { uploading.delete(r.id); });
+  uploading.set(r.id, p);
+  return p;
+}
+async function doUploadAudio(r: Recording): Promise<"uploaded" | "adopted" | "conflict"> {
   await ensureSignedIn();
   const dest = remoteCanonicalPath(r.id, "audio.m4a");
   const info = await FileSystem.getInfoAsync(audioPath(r), { md5: true });
@@ -341,13 +366,25 @@ async function doFlush(canUpload: boolean): Promise<number> {
   if (!(await isCanonical()) || !canUpload || !isSignedIn()) return 0;
   const all = await listRecordings();
   let n = 0;
-  for (const r of all.filter((x) => x.uploadStatus === "pending" && !x.mergePending && !x.mergedInCloud && !x.damaged)) {
+  for (const r of all.filter((x) => x.uploadStatus === "pending" && !x.mergePending && !x.mergedInCloud && !x.damaged && !x.syncError)) {
+    if (!beginUpload(r.id)) continue;
     try {
       if (!r.remoteCreated) {
-        await createRemote(r, `create:${r.id}`);
+        try {
+          await createRemote(r, `create:${r.id}`);
+        } catch (e: any) {
+          // A refusal that retrying cannot change: say why and stop, instead
+          // of "Not synced" forever. The detail screen offers a retry.
+          const code = String(e?.code ?? "");
+          if (/invalid-argument|failed-precondition/.test(code)) {
+            await updateMeta(r.id, (c) => ({ ...c, syncError: String(e?.message ?? e).slice(0, 200) }));
+            notifyChange();
+          }
+          throw e;
+        }
         // A transcript already here was made on the phone (signed out):
         // the server transcribes the upload, and its run replaces this one.
-        await updateMeta(r.id, (c) => ({ ...c, remoteCreated: true,
+        await updateMeta(r.id, (c) => ({ ...c, remoteCreated: true, syncError: undefined,
           ...(c.transcriptStatus === "done" && !c.transcriptRevision ? { deviceTranscript: true } : {}) }));
       }
       const res = await uploadAudioOnce(r);
@@ -356,6 +393,8 @@ async function doFlush(canUpload: boolean): Promise<number> {
       n++;
     } catch (e: any) {
       logEvent(`flushUploads ${r.id}: ${String(e?.message ?? e)}`);
+    } finally {
+      endUpload(r.id);
     }
   }
   if (n) notifyChange();
@@ -368,9 +407,33 @@ async function doFlush(canUpload: boolean): Promise<number> {
  */
 /** The server has no document for this id (it never reached the server). */
 export const isNotFound = (e: any) => e?.code === "functions/not-found" || e?.code === "not-found";
+/** Whether the server has recorded this operation (its answer may have been lost). */
+async function opLanded(id: string, opId: string): Promise<{ landed: boolean; status?: string } | null> {
+  try {
+    const s = await getDocFromServer(doc(db(), "recordings", currentUid(), "items", id));
+    const d = s.data() as any;
+    return { landed: !!d?.ops?.[opId], status: d?.status };
+  } catch { return null; }
+}
 export async function retranscribeRemote(id: string): Promise<void> {
-  const r = await updateMeta(id, (c) => ({ ...c, pendingOp: c.pendingOp ?? `re:${id}:${Date.now()}` }));
-  await callAwake("retranscribe", { id, opId: r.rec.pendingOp }, 60000);
+  // A request left unacknowledged (a timeout) is settled first. Not landed
+  // (or unknown): send it again under its id, so a late arrival stays one
+  // job. Landed and still running: this tap is that request. Landed and
+  // finished: a new operation, since its id would replay as a no-op.
+  const prev = (await updateMeta(id, (c) => c)).rec.pendingOp;
+  const s = prev ? await opLanded(id, prev) : null;
+  if (s?.landed && (s.status === "pending" || s.status === "processing")) {
+    await updateMeta(id, (c) => ({ ...c, pendingOp: undefined }));
+    return;
+  }
+  const opId = prev && !s?.landed ? prev : `re:${id}:${Date.now()}`;
+  await updateMeta(id, (c) => ({ ...c, pendingOp: opId }));
+  try {
+    await callAwake("retranscribe", { id, opId }, 60000);
+  } catch (e) {
+    // The answer was lost, not necessarily the request: ask the server.
+    if (!isAwakeTimeout(e) || !(await opLanded(id, opId))?.landed) throw e;
+  }
   await updateMeta(id, (c) => ({ ...c, pendingOp: undefined }));
 }
 export async function deleteRemote(id: string): Promise<void> {

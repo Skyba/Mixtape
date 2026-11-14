@@ -28,6 +28,11 @@ function fakeAai() {
       if (state.postThrow) throw new Error("socket hang up");
       return { status: state.postStatus || 200, json: async () => state.postResult || { id: "t1" } };
     }
+    if (u.includes("/v2/transcript?")) {
+      state.lists = (state.lists || 0) + 1;
+      if (state.listThrow) throw new Error("socket hang up");
+      return { json: async () => ({ transcripts: state.list || [], page_details: { prev_url: null } }) };
+    }
     if (u.includes("/v2/transcript/")) {
       state.gets.push(u);
       return { json: async () => state.transcript };
@@ -517,4 +522,95 @@ test("detected language is kept apart, so a re-run still auto-detects", async ()
   await c.retranscribe(UID, ID, "re1");
   assert.equal(aai.state.posts[1].language_detection, true);
   assert.equal(aai.state.posts[1].language_code, undefined);
+});
+
+test("delete of a recording the server never had succeeds and blocks a late create", async () => {
+  await reset();
+  const c = build(fakeAai(), { t: Date.now() });
+  const r = await c.deleteRecording(UID, ID, "del1");
+  assert.ok(r.deletedAt);
+  assert.equal((await c.deleteRecording(UID, ID, "del1")).deletedAt, r.deletedAt, "replay-safe");
+  await assert.rejects(c.createRecording(UID, { id: ID }), (e) => e.code === "failed-precondition");
+  await assert.rejects(c.deleteRecording(UID, "not-an-id", "del2"), (e) => e.code === "not-found");
+});
+
+async function stuckJob(aai, clock, c) {
+  await c.createRecording(UID, { id: ID });
+  const gen = await uploadAudio();
+  await c.audioFinalized(UID, ID, gen);
+  aai.state.postThrow = true;
+  const st = await c.maybeStart(UID, ID);
+  aai.state.postThrow = false;
+  clock.t += 11 * 60 * 1000;
+  await c.sweepOne(UID, ID);
+  assert.equal((await docOf()).status, "stuck");
+  return { gen, st };
+}
+
+test("retry of a stuck job finds the lost job at AssemblyAI instead of paying again", async () => {
+  await reset();
+  const aai = fakeAai(); const clock = { t: Date.parse("2026-11-10T12:00:00Z") };
+  const c = build(aai, clock);
+  const { gen, st } = await stuckJob(aai, clock, c);
+  aai.state.list = [
+    { id: "other", status: "completed", created: "2026-11-10T11:00:00.000", audio_url: completed(gen).audio_url },
+    { id: "t1", status: "processing", created: "2026-11-10T12:00:01.123456", audio_url: completed(gen).audio_url },
+  ];
+  aai.state.list.reverse();
+  const r = await c.retranscribe(UID, ID, "re1");
+  assert.equal(r.recovered, "t1");
+  let d = await docOf();
+  assert.equal(aai.state.posts.length, 1, "no second paid job");
+  assert.equal(d.status, "processing"); assert.equal(d.active, st.lockId);
+  assert.equal(d.attempts[st.lockId].state, "submitted"); assert.equal(d.attempts[st.lockId].aaiTranscriptId, "t1");
+  aai.state.transcript = completed(gen);
+  assert.equal((await c.webhook({ uid: UID, id: ID, lockId: st.lockId, payload: { transcript_id: "t1", status: "completed" } })).note, "published");
+});
+
+test("retry of a stuck job whose lost job already finished publishes it", async () => {
+  await reset();
+  const aai = fakeAai(); const clock = { t: Date.parse("2026-11-10T12:00:00Z") };
+  const c = build(aai, clock);
+  const { gen } = await stuckJob(aai, clock, c);
+  aai.state.list = [{ id: "t1", status: "completed", created: "2026-11-10T12:00:01Z", audio_url: completed(gen).audio_url }];
+  aai.state.transcript = completed(gen);
+  await c.retranscribe(UID, ID, "re1");
+  const d = await docOf();
+  assert.equal(d.status, "done"); assert.equal(d.current.rev, 1); assert.equal(aai.state.posts.length, 1);
+});
+
+test("retry of a stuck job: none at AssemblyAI submits anew; AssemblyAI unreachable submits nothing", async () => {
+  await reset();
+  const aai = fakeAai(); const clock = { t: Date.parse("2026-11-10T12:00:00Z") };
+  const c = build(aai, clock);
+  await stuckJob(aai, clock, c);
+  aai.state.listThrow = true;
+  await assert.rejects(c.retranscribe(UID, ID, "re1"), (e) => e.code === "unavailable");
+  assert.equal(aai.state.posts.length, 1);
+  assert.equal((await docOf()).status, "stuck");
+  aai.state.listThrow = false; aai.state.list = [];
+  aai.state.postResult = { id: "t2" };
+  await c.retranscribe(UID, ID, "re2");
+  const d = await docOf();
+  assert.equal(aai.state.posts.length, 2); assert.equal(d.rev, 2); assert.equal(d.status, "processing");
+});
+
+test("a language edit stamped before the claim but landing after it still re-runs", async () => {
+  await reset();
+  const aai = fakeAai(); const clock = { t: Date.parse("2026-11-10T12:00:00Z") };
+  const c = build(aai, clock);
+  await c.createRecording(UID, { id: ID, language: "English", speakers: [] });
+  const gen = await uploadAudio();
+  await c.audioFinalized(UID, ID, gen);
+  const stamp = new Date(clock.t).toISOString();
+  clock.t += 1000;
+  const st = await c.maybeStart(UID, ID);
+  clock.t += 1000;
+  await c.patch(UID, ID, { language: "French", fieldsUpdatedAt: { language: stamp } });
+  aai.state.postResult = { id: "t2" };
+  aai.state.transcript = completed(gen);
+  await c.webhook({ uid: UID, id: ID, lockId: st.lockId, payload: { transcript_id: "t1", status: "completed" } });
+  const d = await docOf();
+  assert.equal(d.status, "processing", "re-run with the language that landed late");
+  assert.equal(aai.state.posts[1].language_code, "fr");
 });

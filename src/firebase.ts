@@ -324,7 +324,16 @@ export async function downloadRemoteFile(
   try {
     await ensureSignedIn();
     const url = await getDownloadURL(ref(storage(), remote));
-    await FileSystem.downloadAsync(url, destUri);
+    const res = await FileSystem.downloadAsync(url, destUri);
+    // downloadAsync writes an error page as readily as the file, and a
+    // dropped connection can leave it short: only a complete 2xx counts.
+    if (res.status < 200 || res.status >= 300) return false;
+    const h = (k: string) => Object.entries(res.headers ?? {}).find(([n]) => n.toLowerCase() === k)?.[1];
+    const len = Number(h("content-length"));
+    if (len && !h("content-encoding")) {
+      const info = await FileSystem.getInfoAsync(destUri);
+      if (!info.exists || info.size !== len) return false;
+    }
     return true;
   } catch {
     return false;
@@ -397,7 +406,15 @@ export async function publishShare(
 
 export async function unpublishShare(shareId: string): Promise<void> {
   await ensureSignedIn();
-  await deleteDoc(doc(db(), "shares", shareId));
+  try {
+    await deleteDoc(doc(db(), "shares", shareId));
+  } catch (e: any) {
+    // The rules refuse deleting a link that no longer exists: already gone
+    // (an earlier offline unpublish that landed late) is what was wanted.
+    if (e?.code !== "permission-denied") throw e;
+    const s = await getDoc(doc(db(), "shares", shareId));
+    if (s.exists()) throw e;
+  }
 }
 
 /** Creates a live share doc up-front; returns its id + URL. */
