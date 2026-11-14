@@ -195,11 +195,18 @@ async function findFreeBase(folder: string, base: string): Promise<string> {
   }
 }
 
+/**
+ * move: rename the file into the library instead of copying it. A copy
+ * needs the take's size free a second time and leaves the only other copy
+ * in the cache, which Android purges under low storage. A live take's first
+ * segment is copied: its segment file is still needed for the merge.
+ */
 export async function saveNewRecording(
   cacheUri: string,
   base: string,
   meta: Omit<Recording, "base" | "folder">,
-  folder: string = INBOX
+  folder: string = INBOX,
+  move = false
 ): Promise<Recording> {
   const r: Recording = {
     ...meta,
@@ -207,8 +214,21 @@ export async function saveNewRecording(
     folder,
   };
   await ensureDir(isLayoutV2() ? idDir(r) : folderDir(folder));
-  await FileSystem.copyAsync({ from: cacheUri, to: audioPath(r) });
-  await writeMeta(r);
+  const dest = audioPath(r);
+  if (!move) {
+    await FileSystem.copyAsync({ from: cacheUri, to: dest });
+    await writeMeta(r);
+    return r;
+  }
+  // Already in place: an earlier save moved it, then died before the sidecar.
+  if (cacheUri !== dest) await FileSystem.moveAsync({ from: cacheUri, to: dest });
+  try {
+    await writeMeta(r);
+  } catch (e) {
+    // Put the file back where the interrupted-take marker expects it.
+    if (cacheUri !== dest) await FileSystem.moveAsync({ from: dest, to: cacheUri }).catch(() => {});
+    throw e;
+  }
   return r;
 }
 

@@ -146,7 +146,13 @@ function buildBase(
   speakers: string[],
   topic: string
 ): string {
-  const date = recordedAt.slice(0, 10);
+  // The local day: a take just after local midnight is named for that day,
+  // not the UTC one before it. Only the name; the id stays the UTC instant.
+  const d = new Date(recordedAt);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const date = isNaN(d.getTime())
+    ? recordedAt.slice(0, 10)
+    : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   return sanitize(`${date} ${speakersLabel(speakers)} - ${topic || "untitled"}`);
 }
 
@@ -273,11 +279,14 @@ export async function processStop(args: StopArgs): Promise<Recording> {
             }
           : undefined,
     },
-    args.folder
+    args.folder,
+    true
   );
   logEvent(`saved local ${rec.base}${args.damaged ? " (damaged: not finalised)" : ""}`);
   // The audio is in the library now; a relaunch must not save it twice.
+  // By start time too: a recovery may have found the file already moved.
   await clearPending(args.cacheUri);
+  if (args.recordedAt) await clearPending(args.recordedAt);
   if (args.damaged) {
     await notify(
       "Interrupted recording kept",
@@ -564,29 +573,52 @@ async function createRemoteOnce(r: Recording): Promise<void> {
 
 /**
  * Replaces the phone's copy with the merged file, then drops the segments.
- * False when the download failed or did not come back as audio:
- * downloadAsync writes an error page to the destination just as readily.
+ * False when it has to wait (a network the settings do not allow, too little
+ * space, a recent failure) or the download failed or did not come back as
+ * audio: downloadAsync writes an error page to the destination just as
+ * readily. Downloaded next to the library file and renamed over it, so it
+ * needs the merged size free once, not twice.
  */
-async function fetchMergedLocal(r: Recording, segments?: string[]): Promise<boolean> {
-  const local = `${FileSystem.cacheDirectory}merged_${r.id.replace(/[^0-9A-Za-z]/g, "")}.m4a`;
+async function fetchMergedLocal(r: Recording, settings: Settings, segments?: string[]): Promise<boolean> {
+  const key = `dl:${r.id}`;
+  if (waiting((await readBackoff())[key])) return false;
+  if (!(await canUploadNow(settings))) {
+    logEvent(`merged download for ${r.base} waits for an allowed network`);
+    return false;
+  }
+  const dest = audioPath(r);
+  const tmp = `${dest}.download`;
   try {
-    if (!(await downloadRemoteFile(await mergeDest(r), local))) return false;
-    const info = await FileSystem.getInfoAsync(local);
-    const size = info.exists ? info.size ?? 0 : 0;
-    if (!size || !(await isPlayable(local, size))) {
-      logEvent(`merged download for ${r.base} is not audio (${size} bytes); keeping the local copy`);
+    // The segments stay until the merged file is verified, so the room it
+    // needs is about their total, beside them.
+    let need = 50e6;
+    for (const uri of segments ?? []) {
+      const i = await FileSystem.getInfoAsync(uri);
+      if (i.exists) need += i.size ?? 0;
+    }
+    const free = await FileSystem.getFreeDiskStorageAsync().catch(() => Number.MAX_SAFE_INTEGER);
+    if (free < need) {
+      logEvent(`merged download for ${r.base} needs ~${Math.round(need / 1e6)} MB, ${Math.round(free / 1e6)} MB free; not downloading`);
       return false;
     }
-    await FileSystem.copyAsync({ from: local, to: audioPath(r) });
+    if (!(await downloadRemoteFile(await mergeDest(r), tmp))) throw new Error("download failed");
+    const info = await FileSystem.getInfoAsync(tmp);
+    const size = info.exists ? info.size ?? 0 : 0;
+    if (!size || !(await isPlayable(tmp, size))) throw new Error(`not audio (${size} bytes)`);
+    await FileSystem.moveAsync({ from: tmp, to: dest });
     for (const uri of segments ?? []) {
       await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
     }
+    await setBackoff(key, null);
     return true;
   } catch (e: any) {
-    logEvent(`merged download for ${r.base} failed: ${String(e?.message ?? e)}`);
+    // Each try can cost the whole file in data: space them out.
+    const n = ((await readBackoff())[key]?.n ?? 0) + 1;
+    await setBackoff(key, { n, at: Date.now() });
+    logEvent(`merged download for ${r.base} failed (${n}), keeping the local copy: ${String(e?.message ?? e)}`);
     return false;
   } finally {
-    await FileSystem.deleteAsync(local, { idempotent: true }).catch(() => {});
+    await FileSystem.deleteAsync(tmp, { idempotent: true }).catch(() => {});
   }
 }
 
@@ -600,8 +632,11 @@ async function stopLive(args: LiveStopArgs, recordedAt: string, id: string): Pro
     `live stop id=${id} segments=${args.segmentUris.length} dur=${args.durationSeconds}s signed=${isSignedIn()}`
   );
 
-  const cloudMerge =
+  const signedMulti =
     isFirebaseConfigured && isSignedIn() && args.segmentUris.length > 1;
+  // Uploading every segment is the take's whole size in data: on a network
+  // the settings do not allow it waits for retryPendingMerges.
+  const cloudMerge = signedMulti && (await canUploadNow(args.settings));
   const hasTranscript = !!args.liveText.trim();
 
   // Save FIRST, from the first segment. Uploading 200+ segments and waiting on
@@ -662,6 +697,10 @@ async function stopLive(args: LiveStopArgs, recordedAt: string, id: string): Pro
     await writeTranscript(rec, args.liveText);
     await writeMeta(rec);
   }
+  if (signedMulti && !cloudMerge) {
+    logEvent(`live stop ${id}: segment upload waits for an allowed network`);
+    rec = await noteMerge(rec, waitingForNetwork(args.settings));
+  }
 
   // Set once the merged audio is in its final place in the cloud, so the
   // upload below leaves it alone.
@@ -680,6 +719,7 @@ async function stopLive(args: LiveStopArgs, recordedAt: string, id: string): Pro
         remote.push(p);
       }
       logEvent(`uploaded ${remote.length} segments, merging…`);
+      rec = await commitMeta(rec, (cur) => (cur.mergePending ? { ...cur, mergePending: { ...cur.mergePending, uploaded: true } } : cur));
       if (await isCanonical()) {
         step = "createRemote";
         // The document must exist before its audio object: the server's
@@ -697,8 +737,9 @@ async function stopLive(args: LiveStopArgs, recordedAt: string, id: string): Pro
       await mergeAudioSegments(remote, await mergeDest(rec));
       mergedToCloud = true;
       const canonical = await isCanonical();
+      await setBackoff(id, null);
       rec = await commitMeta(rec, (cur) => ({
-        ...cur, mergePending: undefined, mergedInCloud: true,
+        ...cur, mergePending: undefined, mergeError: undefined, mergedInCloud: true,
         // Until the download below succeeds the phone holds only the first
         // segment; this is what lets a later run finish the job.
         mergeLocalPending: { id, segments: args.segmentUris },
@@ -709,7 +750,7 @@ async function stopLive(args: LiveStopArgs, recordedAt: string, id: string): Pro
         transcriptStatus: args.transcribeAfterMerge && cur.transcriptStatus === "none" ? "pending" : cur.transcriptStatus,
       }));
       step = "download";
-      if (await fetchMergedLocal(rec, args.segmentUris)) {
+      if (await fetchMergedLocal(rec, args.settings, args.segmentUris)) {
         rec = await commitMeta(rec, (cur) => ({ ...cur, mergeLocalPending: undefined }));
         logEvent("merge ok, downloaded merged file");
       } else {
@@ -720,6 +761,9 @@ async function stopLive(args: LiveStopArgs, recordedAt: string, id: string): Pro
     } catch (e: any) {
       // Recoverable: retryPendingMerges finishes this on the next launch.
       logEvent(`${step} ERROR (${e?.code ?? "?"}) → ${mergedToCloud ? "local copy pending" : "mergePending"}: ${String(e?.message ?? e)}`);
+      if (!mergedToCloud) {
+        rec = await noteMergeFailure(rec, step, e);
+      }
     }
   }
 
@@ -733,25 +777,117 @@ async function stopLive(args: LiveStopArgs, recordedAt: string, id: string): Pro
   return rec;
 }
 
-// A take whose merge keeps failing used to push every segment again on each
-// launch, Sync and background run — 115 MB for two hours, on cellular too.
-// Re-uploads are capped per take, across launches.
-const REUPLOAD_KEY = "mergeReuploads.v1";
-const MAX_REUPLOADS = 3;
+// A take whose merge fails is retried with growing gaps, per take and across
+// launches, and never given up: the old fixed cap of three re-uploads counted
+// failures that sent nothing and left the take "finishing audio" for good.
+// Only segments the cloud lacks are uploaded again.
+const BACKOFF_KEY = "mergeBackoff.v1";
+const BACKOFF_BASE_MS = 15 * 60 * 1000;
+const BACKOFF_MAX_MS = 6 * 60 * 60 * 1000;
+type Backoff = { n: number; at: number };
 let mergeRetryInFlight = false;
 
-async function reuploadCount(id: string, bump: boolean): Promise<number> {
+async function readBackoff(): Promise<Record<string, Backoff>> {
   try {
-    const all = JSON.parse((await AsyncStorage.getItem(REUPLOAD_KEY)) || "{}");
-    const n = all[id] ?? 0;
-    if (bump) {
-      all[id] = n + 1;
-      await AsyncStorage.setItem(REUPLOAD_KEY, JSON.stringify(all));
-    }
-    return n;
+    return JSON.parse((await AsyncStorage.getItem(BACKOFF_KEY)) || "{}");
   } catch {
-    return 0;
+    return {};
   }
+}
+async function setBackoff(key: string, b: Backoff | null): Promise<void> {
+  try {
+    const all = await readBackoff();
+    if (b) all[key] = b;
+    else if (key in all) delete all[key];
+    else return;
+    await AsyncStorage.setItem(BACKOFF_KEY, JSON.stringify(all));
+  } catch {}
+}
+/** Still inside the gap after the last failure. A clock set back ends it. */
+function waiting(b?: Backoff): boolean {
+  if (!b?.n) return false;
+  const since = Date.now() - b.at;
+  return since >= 0 && since < Math.min(BACKOFF_BASE_MS * 2 ** (b.n - 1), BACKOFF_MAX_MS);
+}
+
+const STEP_LABEL: Record<string, string> = {
+  "segment upload": "Uploading the pieces",
+  "segment re-upload": "Uploading the missing pieces",
+  createRemote: "Creating the recording on the server",
+  mergeAudio: "Joining the audio on the server",
+  "mergeAudio (after re-upload)": "Joining the audio on the server",
+};
+
+/** Says on the sidecar why the take is still in pieces, for the screens. */
+async function noteMerge(r: Recording, m: NonNullable<Recording["mergeError"]>): Promise<Recording> {
+  return commitMeta(r, (cur) => (cur.mergePending ? { ...cur, mergeError: m } : cur)).catch(() => r);
+}
+
+/** A failed merge attempt: the next waits longer, and the reason is kept. */
+async function noteMergeFailure(r: Recording, step: string, e: any): Promise<Recording> {
+  const n = ((await readBackoff())[r.id]?.n ?? 0) + 1;
+  await setBackoff(r.id, { n, at: Date.now() });
+  const msg = String(e?.message ?? e);
+  return noteMerge(r, {
+    kind: "failed",
+    reason: isPlainError(e) ? msg : `${STEP_LABEL[step] ?? step} failed: ${msg}`,
+    step,
+    code: e?.code ? String(e.code) : undefined,
+    attempts: n,
+    at: new Date().toISOString(),
+  });
+}
+
+const waitingForNetwork = (s: Settings): NonNullable<Recording["mergeError"]> => ({
+  kind: "waiting",
+  reason: s.uploadOnCellular
+    ? "Waiting for a connection to upload the pieces."
+    : "Waiting for Wi-Fi to upload the pieces (upload on mobile data is off in Settings).",
+  at: new Date().toISOString(),
+  attempts: 0,
+});
+
+/** Whether a storage object exists. Throws on anything but a definite
+ *  "not there", so a network error is never taken for a missing piece. */
+async function remoteExists(path: string): Promise<boolean> {
+  try {
+    await downloadUrlForPath(path);
+    return true;
+  } catch (e: any) {
+    if (e?.code === "storage/object-not-found") return false;
+    throw e;
+  }
+}
+
+/**
+ * Uploads the segments the cloud lacks, from the phone's copies. Returns the
+ * cloud paths that now exist, in order (a piece gone from both is left out:
+ * the merge then has a gap there instead of failing for ever), how many were
+ * uploaded and how many are gone.
+ */
+async function uploadMissingSegments(
+  mp: NonNullable<Recording["mergePending"]>
+): Promise<{ remote: string[]; uploaded: number; gone: number }> {
+  const remote: string[] = [];
+  let uploaded = 0;
+  let gone = 0;
+  for (let i = 0; i < mp.count; i++) {
+    const p = liveSegmentPath(mp.id, i);
+    if (await remoteExists(p)) {
+      remote.push(p);
+      continue;
+    }
+    const local = mp.segments?.[i];
+    const info = local ? await FileSystem.getInfoAsync(local) : null;
+    if (local && info?.exists && (info.size ?? 0)) {
+      await uploadToPath(local, p);
+      uploaded++;
+      remote.push(p);
+    } else {
+      gone++;
+    }
+  }
+  return { remote, uploaded, gone };
 }
 
 /** Re-merges any live recordings whose cloud merge didn't complete. */
@@ -767,17 +903,43 @@ export async function retryPendingMerges(settings: Settings): Promise<number> {
   }
 }
 
+/** The owner's "try again" on a stuck take: drops the wait and runs now. */
+export async function retryMergeNow(id: string, settings: Settings): Promise<number> {
+  await setBackoff(id, null);
+  await setBackoff(`dl:${id}`, null);
+  return retryPendingMerges(settings);
+}
+
 async function retryMerges(settings: Settings): Promise<number> {
+  // The old cap's counters: dropped, so takes it had given up on run again.
+  AsyncStorage.removeItem("mergeReuploads.v1").catch(() => {});
   const all = await listRecordings();
+  const backoff = await readBackoff();
   let fixed = 0;
   for (const r of all.filter((x) => x.mergePending && !activeMerges.has(x.id))) {
     const mp = r.mergePending!;
+    if (waiting(backoff[r.id])) continue;
     let step = "createRemote";
     try {
-      logEvent(`retry merge ${r.base}: ${mp.count} segments`);
-      const remote = Array.from({ length: mp.count }, (_, i) =>
-        liveSegmentPath(mp.id, i)
-      );
+      let remote = Array.from({ length: mp.count }, (_, i) => liveSegmentPath(mp.id, i));
+      // Never uploaded in full (deferred to an allowed network, or cut off):
+      // put back what the cloud lacks before asking for the merge.
+      if (mp.segments && !mp.uploaded) {
+        if (!(await canUploadNow(settings))) {
+          logEvent(`retry merge ${r.base}: segment upload waits for an allowed network`);
+          if (r.mergeError?.kind !== "waiting") await noteMerge(r, waitingForNetwork(settings));
+          continue;
+        }
+        step = "segment upload";
+        logEvent(`retry merge ${r.base}: uploading what the cloud lacks of ${mp.count} segments`);
+        const got = await uploadMissingSegments(mp);
+        if (got.gone) logEvent(`retry merge ${r.base}: ${got.gone} segments are on neither the phone nor the cloud`);
+        if (!got.remote.length) throw PlainError("None of this recording's pieces are left on the phone or in the cloud.");
+        remote = got.remote;
+        await commitMeta(r, (cur) => (cur.mergePending ? { ...cur, mergePending: { ...cur.mergePending, uploaded: true } } : cur));
+      }
+      logEvent(`retry merge ${r.base}: ${remote.length} segments`);
+      step = "createRemote";
       if ((await isCanonical()) && !r.remoteCreated) {
         await createRemoteOnce(r);
         await commitMeta(r, (cur) => ({ ...cur, remoteCreated: true }));
@@ -786,36 +948,27 @@ async function retryMerges(settings: Settings): Promise<number> {
       try {
         await mergeAudioSegments(remote, await mergeDest(r));
       } catch (e: any) {
-        // The upload can now be interrupted (the recording is saved before it
-        // runs), leaving gaps the merge chokes on. Push the local copies again.
-        if (!mp.segments) throw e;
-        logEvent(`retry merge ${r.base}: mergeAudio failed (${e?.code ?? "?"}: ${String(e?.message ?? e)})`);
-        if (!(await canUploadNow(settings))) {
-          logEvent(`retry merge ${r.base}: re-upload waits for an allowed network`);
-          continue;
-        }
-        if ((await reuploadCount(r.id, false)) >= MAX_REUPLOADS) {
-          logEvent(`retry merge ${r.base}: re-uploaded ${MAX_REUPLOADS} times already, not again`);
-          continue;
-        }
-        await reuploadCount(r.id, true);
+        // An interrupted upload leaves gaps the merge chokes on. Put back only
+        // the missing pieces; if none was missing, the failure is the server's.
+        if (!mp.segments || !(await canUploadNow(settings))) throw e;
+        logEvent(`retry merge ${r.base}: mergeAudio failed (${e?.code ?? "?"}: ${String(e?.message ?? e)}), checking for missing segments`);
         step = "segment re-upload";
-        logEvent(`merge failed, re-uploading ${mp.segments.length} segments`);
-        let missing = 0;
-        for (let i = 0; i < mp.segments.length; i++) {
-          const info = await FileSystem.getInfoAsync(mp.segments[i]);
-          if (info.exists) await uploadToPath(mp.segments[i], liveSegmentPath(mp.id, i));
-          else missing++;
-        }
-        if (missing) logEvent(`retry merge ${r.base}: ${missing} segments are gone from the phone`);
+        const got = await uploadMissingSegments(mp);
+        if (!got.uploaded && !got.gone) throw e;
+        if (got.gone) logEvent(`retry merge ${r.base}: ${got.gone} segments are on neither the phone nor the cloud`);
+        if (!got.remote.length) throw PlainError("None of this recording's pieces are left on the phone or in the cloud.");
+        logEvent(`retry merge ${r.base}: re-uploaded ${got.uploaded} missing segments`);
+        remote = got.remote;
         step = "mergeAudio (after re-upload)";
         await mergeAudioSegments(remote, await mergeDest(r));
       }
+      await setBackoff(r.id, null);
       // The cloud audio is complete now, so mark it transcribable before
       // attempting the local copy — the download is for playback only.
       const merged = await commitMeta(r, (cur) => ({
         ...cur,
         mergePending: undefined,
+        mergeError: undefined,
         mergedInCloud: true,
         mergeLocalPending: { id: mp.id, segments: mp.segments },
         transcriptStatus: cur.transcriptStatus === "none" ? "pending" : cur.transcriptStatus,
@@ -825,17 +978,19 @@ async function retryMerges(settings: Settings): Promise<number> {
       const committed = await commitMeta(merged, (cur) => ({ ...cur, uploadStatus: up.uploadStatus, remoteCreated: up.remoteCreated ?? cur.remoteCreated }));
       fixed++;
       step = "download";
-      if (await fetchMergedLocal(committed, mp.segments)) {
+      if (await fetchMergedLocal(committed, settings, mp.segments)) {
         await commitMeta(committed, (cur) => ({ ...cur, mergeLocalPending: undefined }));
       }
       logEvent(`recovered merge for ${r.base}`);
     } catch (e: any) {
       logEvent(`retry merge failed ${r.base} at ${step} (${e?.code ?? "?"}): ${String(e?.message ?? e)}`);
+      // Past the merge, the take is joined; what failed is bookkeeping.
+      if (step !== "upload" && step !== "download") await noteMergeFailure(r, step, e);
     }
   }
   // Merged in the cloud, but the phone still plays the first segment.
   for (const r of all.filter((x) => x.mergeLocalPending && !x.mergePending && !activeMerges.has(x.id))) {
-    if (await fetchMergedLocal(r, r.mergeLocalPending!.segments)) {
+    if (await fetchMergedLocal(r, settings, r.mergeLocalPending!.segments)) {
       await commitMeta(r, (cur) => ({ ...cur, mergeLocalPending: undefined }));
       logEvent(`downloaded merged audio for ${r.base}`);
     }

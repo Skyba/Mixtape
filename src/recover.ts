@@ -35,8 +35,11 @@ async function segmentsInUse(): Promise<Set<string>> {
     for (const u of r.mergePending?.segments ?? []) keep.add(u);
     for (const u of r.mergeLocalPending?.segments ?? []) keep.add(u);
   }
-  // A take that died mid-recording is saved from these on the next launch.
-  for (const u of (await peekPending())?.segments ?? []) keep.add(u);
+  // A take that died mid-recording is saved from these on the next launch,
+  // and a single-file one from its cache file, which is its only copy.
+  const p = await peekPending();
+  for (const u of p?.segments ?? []) keep.add(u);
+  if (p?.cacheUri) keep.add(p.cacheUri);
   return keep;
 }
 

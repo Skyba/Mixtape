@@ -114,7 +114,22 @@ export type Recording = {
   shareId?: string; // set when published to a public link
   // live segments awaiting cloud merge. `segments` are the local cache files,
   // kept so the merge can be retried even if their upload was interrupted.
-  mergePending?: { id: string; count: number; segments?: string[] };
+  // uploaded: every segment went up once (absent = may be partial or none).
+  mergePending?: { id: string; count: number; segments?: string[]; uploaded?: boolean };
+  /**
+   * Why a take with mergePending is still in pieces, for the screens. Phone
+   * only, cleared when the merge lands. "waiting": held for an allowed
+   * network; "failed": the last try failed (retried with growing gaps,
+   * never given up). reason is meant for the owner; step and code for logs.
+   */
+  mergeError?: {
+    kind: "waiting" | "failed";
+    reason: string;
+    step?: string;
+    code?: string;
+    attempts: number;
+    at: string;
+  };
   // The cloud object is the merged recording and the local file may still be
   // the first segment the entry was saved from. Anything uploading this
   // recording must leave the audio alone, or it replaces hours with minutes.

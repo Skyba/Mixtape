@@ -2,6 +2,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as FileSystem from "expo-file-system/legacy";
 import { logEvent } from "./log";
 import type { StopArgs } from "./recordingFlow";
+import { idDir, isLayoutV2 } from "./recordings";
 
 /**
  * A take in progress, written when recording starts and removed when its
@@ -67,6 +68,13 @@ export async function readPending(): Promise<PendingTake | null> {
       return { ...p, segments: kept };
     }
     const info = await FileSystem.getInfoAsync(p.cacheUri);
+    if (!info.exists && isLayoutV2()) {
+      // The save renames the file into the library before writing the
+      // sidecar; a kill between the two leaves it there, not in the cache.
+      const moved = `${idDir({ id: p.startedAt })}audio.m4a`;
+      const m = await FileSystem.getInfoAsync(moved);
+      if (m.exists && (m.size ?? 0)) return { ...p, cacheUri: moved };
+    }
     if (!info.exists || !(info.size ?? 0)) {
       logEvent(`pending take ${p.startedAt}: no audio on disk; dropping marker`);
       await AsyncStorage.removeItem(KEY);

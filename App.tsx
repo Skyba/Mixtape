@@ -35,7 +35,7 @@ import {
   retryPendingTranscriptions,
 } from "./src/recordingFlow";
 import { logEvent, getLogText } from "./src/log";
-import { uploadDebugLog, authReady, watchAuth, onSignedIn, onSignedOut } from "./src/firebase";
+import { uploadDebugLog, authReady, watchAuth, onSignedIn, onSignedOut, updateShare } from "./src/firebase";
 import { getSettings } from "./src/storage";
 import { Recording } from "./src/types";
 
@@ -101,6 +101,10 @@ async function savePendingTake(settings: any) {
   logEvent(`saving interrupted take from ${p.startedAt}${p.segments ? ` (${p.segments.length} segments)` : ""}`);
   try {
     const { startedAt, segments, live, ...args } = p;
+    // The take's public live page still says "live". The save carries the
+    // shareId, and the server closes the link when the recording is created,
+    // but that waits for an upload; this marks it ended now. Best-effort.
+    if (live && p.shareId) updateShare(p.shareId, { live: false }).catch(() => {});
     if (segments) {
       // Finished segments only: the one being written when the app died was
       // never closed. It stays in the cache list, marked interrupted.
