@@ -90,6 +90,12 @@ class MixtapeWakelockModule : Module() {
       appContext.currentActivity != null
     }
 
+    // Milliseconds since boot, sleep included. Durations and the take's cap
+    // are measured on this, so a wall-clock correction cannot move them.
+    Function("elapsedRealtime") {
+      SystemClock.elapsedRealtime().toDouble()
+    }
+
     Function("consumeStopRequest") {
       val was = stopRequested
       stopRequested = false

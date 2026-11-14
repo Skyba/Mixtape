@@ -187,6 +187,29 @@ export function hasActivity(): boolean | null {
   }
 }
 
+/**
+ * A clock for durations: Android's elapsedRealtime, which counts sleep and
+ * ignores wall-clock changes. A build that predates it gets Date.now(). The
+ * choice is fixed per process, so readings from one take always compare.
+ */
+const elapsedFn: (() => number) | null = (() => {
+  try {
+    const f = (mod as any)?.elapsedRealtime;
+    if (typeof f !== "function" || typeof f.call(mod) !== "number") return null;
+    return () => f.call(mod) as number;
+  } catch {
+    return null;
+  }
+})();
+export function monotonicMs(): number {
+  if (elapsedFn) {
+    try {
+      return elapsedFn();
+    } catch {}
+  }
+  return Date.now();
+}
+
 /** Whether the notification's Stop was tapped since the last call. */
 export function consumeStopRequest(): boolean {
   try {

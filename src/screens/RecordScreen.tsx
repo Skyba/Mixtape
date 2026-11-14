@@ -87,6 +87,7 @@ import {
   hasActivity,
   consumeStopRequest,
   onStopRequested,
+  monotonicMs,
 } from "../../modules/mixtape-wakelock";
 
 const SEGMENT_MS = 20000; // live segment length
@@ -158,6 +159,9 @@ const SHARE_WRITE_TIMEOUT_MS = 10000;
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 // How soon to try again when no segment would arm, rather than a whole chunk.
 const ARM_RETRY_MS = 5000;
+// A take shorter than this is an accidental Start/Stop. The recorder often
+// cannot finish a file that short, which then lands as a "damaged" entry.
+const MIN_TAKE_MS = 1500;
 
 // The recorder lives at module scope, not in useAudioRecorder: the hook
 // releases it when the screen unmounts, and a swipe from recents, a render
@@ -267,6 +271,9 @@ export default function RecordScreen() {
   const [paused, setPaused] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [status, setStatus] = useState("");
+  // Trouble during the take, shown on screen as well as in a notification:
+  // with notifications denied the notification alone says nothing.
+  const [warning, setWarning] = useState("");
 
   const [liveMode, setLiveMode] = useState(false);
   const [shareLive, setShareLive] = useState(false);
@@ -375,7 +382,7 @@ export default function RecordScreen() {
     // The backstop fires 10 s after the segment was due. A finish well
     // before that is someone stopping the recording, and restarting the
     // chain would record on after the user asked it to stop.
-    if (Date.now() - segArmedAtRef.current < segMsRef.current) {
+    if (monotonicMs() - segArmedAtRef.current < segMsRef.current) {
       logEvent("recorder stopped from outside mid-segment, ending the take");
       stop();
       return;
@@ -485,10 +492,11 @@ export default function RecordScreen() {
     scheduleSegment(Math.max(1000, Math.min(LIVENESS_MS, left)), token);
   }
 
-  /** Time recorded so far by the wall clock, pauses excluded. Unlike
+  /** Time recorded so far by the take's clock (monotonicMs: a wall-clock
+   *  correction does not move it), pauses excluded. Unlike
    *  elapsedRef it is right after the JS tick was suspended. */
   function activeMs(): number {
-    const end = pausedRef.current ? pauseStartRef.current : Date.now();
+    const end = pausedRef.current ? pauseStartRef.current : monotonicMs();
     return Math.max(0, end - startMsRef.current - pausedMsRef.current);
   }
 
@@ -518,6 +526,7 @@ export default function RecordScreen() {
       // recording if the size ever reads stale, and the audio already written
       // is saved by the normal stop either way — so a false positive here
       // must cost a notification, never a conversation.
+      setWarning("The recording file has not grown for several minutes. The recorder may have stopped: check, and stop and restart if needed.");
       notify(
         "Recording may have stopped",
         "The recording file has not grown for several minutes. Open Mixtape and check."
@@ -534,6 +543,12 @@ export default function RecordScreen() {
     () =>
       watchSilence((silenced) => {
         logEvent(`mic silenced=${silenced}`);
+        if (!isRecordingInProgress()) return;
+        setWarning((w) =>
+          silenced
+            ? "Nothing is being recorded: Android has cut the microphone (another app has it, or a call is running). Keep Mixtape on screen; the take records silence until then."
+            : w.startsWith("Nothing is being recorded") ? "Microphone is back. The take was silent for a while." : w
+        );
         // A notification, not an Alert: this fires precisely when another app
         // has taken the mic, which means that app is in front and an Alert
         // would be drawn behind it. It also re-arms on each segment, so only
@@ -808,7 +823,9 @@ export default function RecordScreen() {
   async function warnIfLowSpace(hours: number) {
     try {
       const free = await FileSystem.getFreeDiskStorageAsync();
-      // About 58 MB an hour at this bitrate, and the save copies it once.
+      // About 58 MB an hour at this bitrate. A single file is moved at the
+      // save, but a segmented take holds its segments and the merged file
+      // at once, so this keeps room for twice that.
       const need = hours * 58e6 * 2;
       if (free < need) {
         logEvent(`low storage at start: ${Math.round(free / 1e6)} MB free, ${hours}h take needs ~${Math.round(need / 1e6)} MB`);
@@ -821,7 +838,7 @@ export default function RecordScreen() {
   function resetTakeState(mode: "single" | "chunked" | "live") {
     takeModeRef.current = mode;
     takeStartRef.current = new Date().toISOString();
-    startMsRef.current = Date.now();
+    startMsRef.current = monotonicMs();
     pausedRef.current = false;
     pausedMsRef.current = 0;
     ownStopsRef.current.clear();
@@ -837,19 +854,10 @@ export default function RecordScreen() {
   function startTick() {
     stopTick();
     tick.current = setInterval(() => {
-      // Use real elapsed time (native recorded duration / wall-clock), not a JS
-      // counter — so the timer stays correct even when the screen is off and the
-      // JS engine was suspended.
-      let secs = elapsedRef.current + 1;
-      if (liveOn.current || chunkedRef.current) {
-        secs = Math.floor(
-          (Date.now() - startMsRef.current - pausedMsRef.current) / 1000
-        );
-      } else {
-        try {
-          secs = Math.floor((recorder.getStatus().durationMillis || 0) / 1000);
-        } catch {}
-      }
+      // The take's own clock, not a JS counter, so the timer stays correct
+      // when the JS engine was suspended; and not the recorder's duration,
+      // which follows the wall clock and jumps with a clock correction.
+      const secs = Math.floor(activeMs() / 1000);
       elapsedRef.current = secs;
       setElapsed(secs);
       // Enforce the cap for both modes. In normal mode the native forDuration
@@ -939,7 +947,25 @@ export default function RecordScreen() {
     });
   }
 
+  /** A take without the microphone records nothing while the timer counts
+   *  up; a segmented one retried every few seconds and ended "No audio
+   *  captured." Refused up front instead. Unknown (old build) proceeds. */
+  async function micAllowed(): Promise<boolean> {
+    try {
+      let perm = await AudioModule.getRecordingPermissionsAsync();
+      if (!perm.granted && perm.canAskAgain) perm = await AudioModule.requestRecordingPermissionsAsync();
+      if (perm.granted) return true;
+    } catch {
+      return true;
+    }
+    logEvent("start refused: no microphone permission");
+    setStatus("Not recording: Mixtape is not allowed to use the microphone. Allow it under Android Settings > Apps > Mixtape > Permissions, then tap Start again.");
+    return false;
+  }
+
   async function start() {
+    if (!(await micAllowed())) return;
+    setWarning("");
     if (!(await batteryGate())) {
       setStatus("Set Mixtape to Unrestricted, then tap Start again.");
       return;
@@ -1121,6 +1147,7 @@ export default function RecordScreen() {
               logEvent(`seg${index} armed on the built-in mic; the dongle would not`);
               if (!micFallbackWarnedRef.current) {
                 micFallbackWarnedRef.current = true;
+                setWarning("The external microphone stopped working: the rest of this take uses the phone's own mic.");
                 notify(
                   "Switched to the phone mic",
                   "The external microphone stopped working, so the rest of this recording uses the phone's own mic."
@@ -1147,6 +1174,7 @@ export default function RecordScreen() {
           // silence here is how 39 minutes went missing without a word.
           if (!micFallbackWarnedRef.current) {
             micFallbackWarnedRef.current = true;
+            setWarning("Nothing is being recorded: the recorder could not start a new segment. Stop and restart the recording.");
             notify(
               "Recording has stopped capturing",
               "The recorder could not start a new segment. Stop and restart the recording."
@@ -1166,7 +1194,7 @@ export default function RecordScreen() {
         }, SEG_PROBE_MS);
       } catch {}
       if (stale()) return;
-      segArmedAtRef.current = Date.now();
+      segArmedAtRef.current = monotonicMs();
       const token = ++segTokenRef.current;
       // Native tick first: it fires with the app backgrounded, which the JS
       // timer does not. The setTimeout stays only as the path for a build that
@@ -1230,10 +1258,10 @@ export default function RecordScreen() {
     // mode survives that on the native forDuration cap; chunked mode had
     // nothing, which is how a take ran for 51 hours. This boundary is driven
     // by the native recorder finishing, so it still runs with the screen off —
-    // and it reads wall-clock, because elapsedRef goes stale for exactly the
+    // and it reads the take's clock, because elapsedRef goes stale for exactly the
     // same reason the interval does.
     const capMs = durationRef.current * 3600 * 1000;
-    const ranMs = Date.now() - startMsRef.current - pausedMsRef.current;
+    const ranMs = monotonicMs() - startMsRef.current - pausedMsRef.current;
     const capReached = !isFinal && ranMs >= capMs;
 
     // Start the next segment immediately — unless we're rolling *because* of a
@@ -1373,11 +1401,18 @@ export default function RecordScreen() {
     stopTick();
     try {
       recorder.pause();
+      // expo-audio's forDuration timer keeps running through a pause and
+      // stops the file when it fires, ending the take mid-pause. Any record()
+      // call cancels that timer; with no forDuration it arms none. It resumes
+      // the recorder too, so pause again at once: a few milliseconds of the
+      // pause are in the file. resume() arms the timer for the time left.
+      recorder.record();
+      recorder.pause();
     } catch {}
     // The liveness check skips a paused file instead of calling it stalled,
     // and the limit and the saved length leave the pause out.
     pausedRef.current = true;
-    pauseStartRef.current = Date.now();
+    pauseStartRef.current = monotonicMs();
     setPaused(true);
   }
 
@@ -1390,7 +1425,7 @@ export default function RecordScreen() {
   async function pauseSegments() {
     pausedRef.current = true;
     takeGenRef.current += 1;
-    pauseStartRef.current = Date.now();
+    pauseStartRef.current = monotonicMs();
     setPaused(true);
     stopTick();
     await rollSegment(false);
@@ -1398,7 +1433,7 @@ export default function RecordScreen() {
 
   function resumeSegments() {
     takeGenRef.current += 1;
-    pausedMsRef.current += Date.now() - pauseStartRef.current;
+    pausedMsRef.current += monotonicMs() - pauseStartRef.current;
     pausedRef.current = false;
     setPaused(false);
     startTick();
@@ -1408,7 +1443,7 @@ export default function RecordScreen() {
   function resume() {
     if (liveOn.current || chunkedRef.current) return resumeSegments();
     if (pausedRef.current) {
-      pausedMsRef.current += Date.now() - pauseStartRef.current;
+      pausedMsRef.current += monotonicMs() - pauseStartRef.current;
       pausedRef.current = false;
     }
     try {
@@ -1496,13 +1531,11 @@ export default function RecordScreen() {
     takeGenRef.current += 1;
     placeGenRef.current += 1;
     stopTick();
-    // The wall clock, pauses left out: elapsedRef is stale whenever the JS
-    // tick was suspended, and a recorder that stopped itself reads 0.
-    let seconds = Math.floor(activeMs() / 1000);
-    try {
-      const derived = Math.floor((recorder.getStatus().durationMillis || 0) / 1000);
-      if (derived > 0) seconds = derived;
-    } catch {}
+    // The take's own clock, pauses left out: elapsedRef is stale whenever the
+    // JS tick was suspended, and the recorder's duration follows the wall
+    // clock. A finish delivered late (JS suspended) is held to the limit.
+    const ranMs = activeMs();
+    const seconds = Math.min(Math.floor(ranMs / 1000), Math.round(durationRef.current * 3600));
     setPaused(false);
     pausedRef.current = false;
     let stopError = "";
@@ -1521,6 +1554,14 @@ export default function RecordScreen() {
     if (!uri) {
       setStatus("No audio captured.");
       if (startedAt) await clearPending(startedAt);
+      endTake(seq);
+      return;
+    }
+    if (ranMs < MIN_TAKE_MS) {
+      logEvent(`take under ${MIN_TAKE_MS} ms (${Math.round(ranMs)} ms), not kept`);
+      await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
+      if (startedAt) await clearPending(startedAt);
+      setStatus("Too short to keep (under 2 seconds): not saved.");
       endTake(seq);
       return;
     }
@@ -1607,6 +1648,19 @@ export default function RecordScreen() {
     }
   }
 
+  /** A segmented take under MIN_TAKE_MS: its segments are deleted, not
+   *  saved. True when it was dropped (the caller returns). */
+  async function droppedShortTake(ranMs: number, startedAt: string | null, seq: number): Promise<boolean> {
+    if (ranMs >= MIN_TAKE_MS) return false;
+    logEvent(`take under ${MIN_TAKE_MS} ms (${Math.round(ranMs)} ms), not kept`);
+    for (const u of segUris.current) await FileSystem.deleteAsync(u, { idempotent: true }).catch(() => {});
+    segUris.current = [];
+    await clearPending(startedAt ?? undefined);
+    setStatus("Too short to keep (under 2 seconds): not saved.");
+    endTake(seq);
+    return true;
+  }
+
   async function stopChunked() {
     if (!chunkedRef.current) return; // idempotent
     chunkedRef.current = false;
@@ -1618,7 +1672,8 @@ export default function RecordScreen() {
     stopTick();
     // elapsedRef only moves while the JS tick runs, which it does not with
     // the screen off.
-    const seconds = Math.floor(activeMs() / 1000);
+    const ranMs = activeMs();
+    const seconds = Math.floor(ranMs / 1000);
     pausedRef.current = false;
     setPaused(false);
     setStatus("Finishing last chunk…");
@@ -1629,6 +1684,7 @@ export default function RecordScreen() {
     setIsRecording(false);
     updateTakeService("Saving the recording…");
     logEvent(`stop chunked: chunks=${segUris.current.length} dur=${seconds}s`);
+    if (await droppedShortTake(ranMs, startedAt, seq)) return;
     if (segUris.current.length === 0) {
       setStatus("No audio captured.");
       await clearPending(startedAt ?? undefined);
@@ -1659,7 +1715,7 @@ export default function RecordScreen() {
       setStatus(
         rec.mergePending
           ? `Saved: ${rec.base}
-Still joining the audio — it finishes on the next launch.`
+${rec.mergeError?.kind === "waiting" ? rec.mergeError.reason : "Still joining the audio — it finishes on the next launch."}`
           : `Saved: ${rec.base}
 Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
       );
@@ -1681,7 +1737,8 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
     cancelSegment();
     stopDiarization();
     stopTick();
-    const seconds = Math.floor(activeMs() / 1000);
+    const ranMs = activeMs();
+    const seconds = Math.floor(ranMs / 1000);
     pausedRef.current = false;
     setPaused(false);
     setStatus("Finishing last segment…");
@@ -1691,6 +1748,10 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
     takeStartRef.current = null;
     setIsRecording(false);
     updateTakeService("Saving the recording…");
+    if (await droppedShortTake(ranMs, startedAt, seq)) {
+      closeLiveShare("the take was too short to keep");
+      return;
+    }
     if (segUris.current.length === 0) {
       setStatus("No audio captured.");
       await clearPending(startedAt ?? undefined);
@@ -1750,7 +1811,9 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
         setStatus(
           `Saved: ${rec.base}\nUpload: ${rec.uploadStatus}` +
             (serverTranscribes
-              ? rec.mergePending ? " · transcribes once the audio is joined" : " · transcribing on the server"
+              ? rec.mergePending
+                ? ` · transcribes once the audio is joined${rec.mergeError?.kind === "waiting" ? `\n${rec.mergeError.reason}` : ""}`
+                : " · transcribing on the server"
               : eligible ? "" : " · add an AssemblyAI key to transcribe")
         );
       }
@@ -1861,6 +1924,7 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
               : `auto-stops in ${fmt(Math.max(0, durationH * 3600 - elapsed))}`}
           </Text>
           <Text style={styles.metaLine}>adjust anything below — live</Text>
+          {warning ? <Text style={styles.warning}>{warning}</Text> : null}
         </View>
       )}
 
@@ -2192,6 +2256,7 @@ const styles = StyleSheet.create({
   elapsedPaused: { color: "#fbbf24" },
   remaining: { color: "#9aa0a6", fontSize: 14, marginTop: 6 },
   metaLine: { color: "#6b7280", fontSize: 13, marginTop: 8 },
+  warning: { color: "#f87171", fontSize: 14, marginTop: 10, textAlign: "center", lineHeight: 20 },
   controlRow: { flexDirection: "row", gap: 12, marginTop: 18 },
   pauseBtn: {
     backgroundColor: "#23262d",
