@@ -135,6 +135,11 @@ export default function LoginScreen({ navigation }: Props) {
         placeholderTextColor="#6b7280"
         autoCapitalize="none"
         keyboardType="email-address"
+        // Without these hints Android autofill (Google Password Manager,
+        // 1Password) can't tell what the fields are.
+        autoComplete="email"
+        textContentType="username"
+        importantForAutofill="yes"
       />
       <TextInput
         style={[styles.input, { marginTop: 10 }]}
@@ -144,6 +149,9 @@ export default function LoginScreen({ navigation }: Props) {
         placeholderTextColor="#6b7280"
         autoCapitalize="none"
         secureTextEntry
+        autoComplete="current-password"
+        textContentType="password"
+        importantForAutofill="yes"
         onSubmitEditing={emailAuth}
       />
 
