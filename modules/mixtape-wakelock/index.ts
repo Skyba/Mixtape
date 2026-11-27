@@ -60,8 +60,12 @@ export function listAudioInputs(): AudioInput[] {
   }
 }
 
-/** Types that exist to be a microphone. A USB receiver or dongle is here. */
-const MIC_TYPES = ["usb", "usb-headset", "usb-accessory"];
+/**
+ * Types that exist to be a microphone. A USB receiver or dongle is here, and
+ * so is a wired one: a mic on a USB-C-to-3.5mm adapter (or a headset jack)
+ * reports TYPE_WIRED_HEADSET, not a USB type, and was being ignored.
+ */
+const MIC_TYPES = ["usb", "usb-headset", "usb-accessory", "wired"];
 
 /**
  * The input to prefer automatically, or null to stay on the phone's own mic.

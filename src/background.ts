@@ -3,7 +3,7 @@ import { isCanonical, flushUploads } from "./cloud";
 import { runLocalMigration } from "./localMigration";
 import { replayOutbox } from "./outbox";
 import { canUploadNow } from "./network";
-import { authReady } from "./firebase";
+import { authReady, isSignedIn, isFirebaseConfigured, recoverKeptSession } from "./firebase";
 import { getSettings } from "./storage";
 import { logEvent } from "./log";
 
@@ -41,6 +41,12 @@ if (mods) {
         // here before that finishes, so without this both jobs read "signed
         // out" and the task is a silent no-op — which is the whole feature.
         await authReady();
+        // A headless start can come before the network is allowed (Doze): the
+        // stored session is never deleted for that, only checked and kept.
+        if (isFirebaseConfigured && !isSignedIn()) {
+          await logEvent("background task: auth restored signed out");
+          await recoverKeptSession("background", false);
+        }
         // A recording is only transcribable once its sidecar is in Storage,
         // and the upload is skipped when the phone is on cellular and the
         // Wi-Fi-only setting is on. Without this the recording waits for the

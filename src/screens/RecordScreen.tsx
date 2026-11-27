@@ -77,6 +77,7 @@ import {
   AudioInput,
   acquireWakelock,
   externalInput,
+  listAudioInputs,
   releaseWakelock,
   watchSilence,
   cancelSegment,
@@ -331,6 +332,7 @@ export default function RecordScreen() {
   const ownStopsRef = useRef(new Set<string>());
   const segLiveRef = useRef(false); // a segment is prepared or recording
   const takeInputRef = useRef<string | undefined>(undefined); // mic at take start
+  const inputsSigRef = useRef(""); // last input list logged
   // Fixed for the take, unlike liveOn/chunkedRef, which drop at Stop while
   // the marker still has to describe the segments until the save.
   const takeModeRef = useRef<"single" | "chunked" | "live">("single");
@@ -591,6 +593,14 @@ export default function RecordScreen() {
    * nothing is recording yet, which would route a take away from the dongle.
    */
   function refreshMic() {
+    // The whole list, logged when it changes: a mic that is not picked up
+    // shows here with the type Android gave it.
+    const all = listAudioInputs();
+    const sig = all.map((i) => `${i.id}:${i.name}:${i.type}:${i.channels.join("/")}`).join(", ");
+    if (sig !== inputsSigRef.current) {
+      inputsSigRef.current = sig;
+      logEvent(`mic inputs: ${sig || "(none listed)"}`);
+    }
     const ext = externalInput();
     extRef.current = ext;
     setMic(ext);
@@ -609,9 +619,12 @@ export default function RecordScreen() {
    * which would drag a live take off the dongle.
    */
   async function probeRoutedMic() {
-    if (extRef.current) return;
     try {
+      // Safe with a dongle too: it was set as the preferred device, so this
+      // reads it back instead of pinning the built-in mic.
       const input: any = await recorder.getCurrentInput();
+      logEvent(`mic: recorder reports ${input?.name ?? "?"} type=${input?.type ?? "?"} uid=${input?.uid ?? "?"}`);
+      if (extRef.current) return;
       if (!input?.name) return;
       setRouted({
         name: String(input.name),
@@ -856,6 +869,8 @@ export default function RecordScreen() {
     ownStopsRef.current.clear();
     segLiveRef.current = false;
     takeInputRef.current = extRef.current?.name;
+    const ext = extRef.current;
+    logEvent(`mic at take start (${mode}): requested ${ext ? `${ext.name} id=${ext.id} type=${ext.type} channels=${ext.channels.join("/")}` : "none (system routing, phone mic)"}`);
   }
 
   function stopTick() {
@@ -1203,6 +1218,7 @@ export default function RecordScreen() {
               `seg${index} level=${shown} input=${armedOn}`
             );
           } catch {}
+          if (index === 0 && started) probeRoutedMic();
         }, SEG_PROBE_MS);
       } catch {}
       if (stale()) return;

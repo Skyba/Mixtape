@@ -32,6 +32,8 @@ import {
 } from "firebase/firestore";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { AppState } from "react-native";
+import * as Updates from "expo-updates";
 import * as FileSystem from "expo-file-system/legacy";
 import type { Utterance } from "./transcription";
 import * as Crypto from "expo-crypto";
@@ -52,17 +54,182 @@ function app(): FirebaseApp {
   return getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
 }
 
+// The SDK deletes the stored user on ANY failure of the launch reload except
+// auth/network-request-failed (reloadAndSetCurrentUserOrClear), so a transient
+// server or client error signs the phone out for good. The stored user is
+// therefore only removed when the app itself signs out or has confirmed with
+// the token server that the session is dead; otherwise it is kept and checked.
+const USER_KEY_PREFIX = "firebase:authUser:";
+let allowUserRemoval = false;
+const RNPersistence: any = getReactNativePersistence(AsyncStorage);
+class GuardedPersistence extends RNPersistence {
+  async _remove(key: string): Promise<void> {
+    if (key.startsWith(USER_KEY_PREFIX) && !allowUserRemoval) {
+      logEvent("auth: SDK asked to delete the stored session; kept it (not a sign-out)");
+      return;
+    }
+    return super._remove(key);
+  }
+}
+
+// What the launch restore went through, for the log line when it fails.
+let restoreNote = "";
+const tag = (x: string) => x.slice(0, 6);
+
+// Logs every failed call to the auth servers (code from the body, never the
+// URL query or tokens), so the next drop says whether it was the network, the
+// token server or the account lookup.
+const realFetch = globalThis.fetch;
+globalThis.fetch = (async (input: any, init?: any) => {
+  const url: string = typeof input === "string" ? input : input?.url ?? "";
+  const m = /^https:\/\/(identitytoolkit|securetoken)\.googleapis\.com(\/[^?]*)/.exec(url);
+  if (!m) return realFetch(input, init);
+  const what = `${m[1]}${m[2]}`;
+  try {
+    const res = await realFetch(input, init);
+    if (!res.ok && typeof res.clone === "function") {
+      res.clone().text().then((t) => {
+        let code = t.slice(0, 80);
+        try { code = JSON.parse(t)?.error?.message ?? code; } catch {}
+        logEvent(`auth http ${what} ${res.status} ${code}`);
+      }).catch(() => {});
+    }
+    return res;
+  } catch (e: any) {
+    logEvent(`auth http ${what} threw: ${String(e?.message ?? e)}`);
+    throw e;
+  }
+}) as typeof fetch;
+
 let _auth: Auth | null = null;
 function auth(): Auth {
   if (_auth) return _auth;
   try {
-    _auth = initializeAuth(app(), {
-      persistence: getReactNativePersistence(AsyncStorage),
-    });
+    _auth = initializeAuth(app(), { persistence: GuardedPersistence as any });
+    // Initialisation is queued, so this wraps the instance before the restore
+    // runs. The SDK swallows the reload error; refreshing the token first
+    // records it (and is a free retry when it was transient).
+    const a = _auth as any;
+    const orig = a.reloadAndSetCurrentUserOrClear;
+    if (typeof orig === "function") {
+      a.reloadAndSetCurrentUserOrClear = async function (this: any, user: any) {
+        const exp = user?.stsTokenManager?.expirationTime;
+        restoreNote = `stored token expiry ${exp ? new Date(exp).toISOString() : "?"}`;
+        try { await user.getIdToken(); } catch (e: any) {
+          restoreNote += `, token refresh failed: ${e?.code ?? ""} ${String(e?.message ?? e).slice(0, 120)}`;
+        }
+        await orig.call(this, user);
+        if (!this.currentUser) restoreNote += ", SDK dropped it after the account reload";
+      };
+    }
   } catch {
     _auth = getAuth(app());
   }
   return _auth;
+}
+
+function userKey(): string {
+  return `${USER_KEY_PREFIX}${firebaseConfig.apiKey}:${auth().name}`;
+}
+
+const RECOVER_RELOAD_KEY = "auth.recoverReloadAt";
+let recovering: Promise<void> | null = null;
+/**
+ * Runs when the SDK came up signed out although a stored session is still
+ * there and the app did not sign out. Asks the token server directly whether
+ * the refresh token is good: a dead session is deleted (the normal signed-out
+ * flow follows), a live one is handed back to the SDK. `allowReload` is false
+ * in the background task: it never restarts the app.
+ */
+export function recoverKeptSession(where: string, allowReload: boolean): Promise<void> {
+  if (!isFirebaseConfigured) return Promise.resolve();
+  if (!recovering) {
+    recovering = doRecover(where, allowReload).catch((e: any) => {
+      logEvent(`auth recover (${where}) failed: ${String(e?.message ?? e)}`);
+    }).finally(() => { recovering = null; });
+  }
+  return recovering;
+}
+
+async function doRecover(where: string, allowReload: boolean): Promise<void> {
+  if (auth().currentUser || allowUserRemoval) return;
+  const key = userKey();
+  const raw = await AsyncStorage.getItem(key);
+  if (!raw) return;
+  const stored = JSON.parse(raw);
+  const refreshToken: string | undefined = stored?.stsTokenManager?.refreshToken;
+  const who = `uid=${tag(String(stored?.uid ?? ""))}`;
+  if (restoreNote) logEvent(`auth recover (${where}): SDK restore: ${restoreNote}`);
+  if (!refreshToken) {
+    logEvent(`auth recover (${where}): stored ${who} has no refresh token; deleting it`);
+    await AsyncStorage.removeItem(key);
+    return;
+  }
+  let res: Response;
+  try {
+    res = await realFetch(`https://securetoken.googleapis.com/v1/token?key=${firebaseConfig.apiKey}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: `grant_type=refresh_token&refresh_token=${encodeURIComponent(refreshToken)}`,
+    });
+  } catch (e: any) {
+    logEvent(`auth recover (${where}): ${who} not checked, network: ${String(e?.message ?? e)}; kept for next launch`);
+    return;
+  }
+  let body: any = null;
+  try { body = await res.json(); } catch {}
+  if (!res.ok) {
+    const code = String(body?.error?.message ?? `http ${res.status}`);
+    if (/^(TOKEN_EXPIRED|USER_DISABLED|USER_NOT_FOUND|INVALID_REFRESH_TOKEN)/.test(code)) {
+      logEvent(`auth recover (${where}): ${who} is really signed out (${code}); deleting the stored session`);
+      await AsyncStorage.removeItem(key);
+    } else {
+      logEvent(`auth recover (${where}): ${who} check failed (${code}); kept for next launch`);
+    }
+    return;
+  }
+  logEvent(`auth recover (${where}): ${who} refresh token is VALID; restoring the session`);
+  // Fresh tokens into the stored record, so the SDK's next read needs no refresh.
+  if (body?.id_token && stored.stsTokenManager) {
+    stored.stsTokenManager.accessToken = body.id_token;
+    stored.stsTokenManager.refreshToken = body.refresh_token ?? refreshToken;
+    stored.stsTokenManager.expirationTime = Date.now() + Number(body.expires_in ?? 3600) * 1000;
+    await AsyncStorage.setItem(key, JSON.stringify(stored));
+  }
+  // The SDK's storage-event handler re-reads the stored user and adopts it
+  // without the reload that dropped it (internal, so checked before use).
+  const a = auth() as any;
+  if (typeof a._onStorageEvent === "function") {
+    try { await a._onStorageEvent(); } catch (e: any) {
+      logEvent(`auth recover (${where}): in-place restore threw: ${String(e?.message ?? e)}`);
+    }
+  }
+  if (auth().currentUser) {
+    logEvent(`auth recover (${where}): session restored in place`);
+    return;
+  }
+  // Otherwise restart the JS once, so the SDK reads the record afresh.
+  if (!allowReload || AppState.currentState !== "active" || !Updates.isEnabled) {
+    logEvent(`auth recover (${where}): not restored; the next launch reads the kept session`);
+    return;
+  }
+  // Lazy: recordingFlow and pendingTake import this module.
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { isRecordingInProgress } = require("./recordingFlow");
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { peekPending } = require("./pendingTake");
+  if (isRecordingInProgress() || (await peekPending())) {
+    logEvent(`auth recover (${where}): a take is recording or saving; no restart, the next launch reads the kept session`);
+    return;
+  }
+  const last = Number(await AsyncStorage.getItem(RECOVER_RELOAD_KEY)) || 0;
+  if (Date.now() - last < 10 * 60 * 1000) {
+    logEvent(`auth recover (${where}): restarted less than 10 min ago; not again`);
+    return;
+  }
+  await AsyncStorage.setItem(RECOVER_RELOAD_KEY, String(Date.now()));
+  await logEvent(`auth recover (${where}): restarting the app once to restore the session`);
+  await Updates.reloadAsync();
 }
 
 export function isSignedIn(): boolean {
@@ -123,7 +290,12 @@ export async function signInWithGoogleIdToken(
 let userSignOut = false;
 export async function signOutFirebase(): Promise<void> {
   userSignOut = true;
-  await signOut(auth());
+  allowUserRemoval = true;
+  try {
+    await signOut(auth());
+  } finally {
+    allowUserRemoval = false;
+  }
 }
 
 export function subscribeAuth(
@@ -151,6 +323,7 @@ export function onSignedOut(cb: () => void): () => void {
   return () => { signOutCbs.delete(cb); };
 }
 let watching = false;
+let lastMidSessionCheck = 0;
 /**
  * Logs every auth change, so the next unexplained sign-out can be traced.
  * The last uid is persisted: a launch that restores no user although the
@@ -164,13 +337,17 @@ export function watchAuth(): void {
     const uid = u?.uid ?? null;
     const was = prev;
     prev = uid;
-    const tag = (x: string) => x.slice(0, 6);
     if (was === undefined) {
       let last: string | null = null;
       try { last = await AsyncStorage.getItem(LAST_UID_KEY); } catch {}
       if (uid) logEvent(`auth: restored signed in uid=${tag(uid)}`);
-      else if (last) logEvent(`auth: restored SIGNED OUT, but the last session was signed in as uid=${tag(last)} and Settings sign-out was not used (session lost or revoked)`);
-      else logEvent("auth: restored signed out");
+      else {
+        let kept = false;
+        try { kept = !!(await AsyncStorage.getItem(userKey())); } catch {}
+        if (last) logEvent(`auth: restored SIGNED OUT, but the last session was signed in as uid=${tag(last)} and Settings sign-out was not used (session ${kept ? "kept in storage, checking it" : "gone from storage"})${restoreNote ? `; ${restoreNote}` : ""}`);
+        else logEvent(`auth: restored signed out${kept ? " with a stored session; checking it" : ""}`);
+        if (kept) recoverKeptSession("launch", true);
+      }
       if (uid && uid !== last) AsyncStorage.setItem(LAST_UID_KEY, uid).catch(() => {});
       return;
     }
@@ -185,6 +362,12 @@ export function watchAuth(): void {
       logEvent(`auth: signed OUT uid=${tag(was ?? "")} ${byUser ? "by the user (Settings)" : "NOT by the user (token revoked/expired or SDK cleared it)"}`);
       if (byUser) AsyncStorage.removeItem(LAST_UID_KEY).catch(() => {});
       for (const cb of signOutCbs) { try { cb(); } catch {} }
+      // The SDK signs out by itself when a token call says the user is
+      // invalid; the stored session was kept, so check it the same way.
+      if (!byUser && Date.now() - lastMidSessionCheck > 10 * 60 * 1000) {
+        lastMidSessionCheck = Date.now();
+        recoverKeptSession("mid-session", false);
+      }
     }
   });
 }
