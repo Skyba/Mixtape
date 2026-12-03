@@ -393,12 +393,26 @@ export default function RecordScreen() {
       rollSegment(false);
       return;
     }
-    // The backstop fires 10 s after the segment was due. A finish well
-    // before that is someone stopping the recording, and restarting the
-    // chain would record on after the user asked it to stop.
+    // The backstop fires 10 s after the segment was due, so a finish well
+    // before that came from outside. Without our own service it is most
+    // likely expo-audio's notification Stop, and the user asked to stop.
+    //
+    // With our service held, that Stop does not exist — the notification's
+    // Stop arrives through onStopRequested instead — so an early finish is
+    // the platform closing the recorder: mic contention with another app, or
+    // an OEM audio-policy stop. Ending the take there used to throw away the
+    // rest of it: ninety seconds into chunk forty of a four-hour interview,
+    // two hours were saved and nothing after was recorded, with the screen
+    // off and no one told. Rolling keeps what this segment captured and
+    // starts the next; the worst a wrong guess costs is a short segment.
     if (monotonicMs() - segArmedAtRef.current < segMsRef.current) {
-      logEvent("recorder stopped from outside mid-segment, ending the take");
-      stop();
+      if (!ownServiceRef.current) {
+        logEvent("recorder stopped from outside mid-segment, no own service: ending the take");
+        stop();
+        return;
+      }
+      logEvent(`seg${segUris.current.length} recorder finished early with the service held; rolling`);
+      rollSegment(false);
       return;
     }
     // A chunk hit its native backstop because the roll was late (Doze).
@@ -415,6 +429,9 @@ export default function RecordScreen() {
   };
   // Guards re-entry into start() across its awaits; see start().
   const startingRef = useRef(false);
+  // Whether the app's own microphone service holds the current take. Decides
+  // what an unexplained recorder finish means; see onRecStatusRef.
+  const ownServiceRef = useRef(false);
   const stopRef = useRef<() => Promise<void>>(async () => {});
   stopRef.current = stop;
   const markerRef = useRef<() => Promise<void>>(async () => {});
@@ -747,14 +764,19 @@ export default function RecordScreen() {
    * Holds the app's own microphone service for the take. Must run while the
    * app is on screen, which a tap on Start guarantees.
    */
-  async function beginTake() {
+  /** Returns whether the app's own microphone service is held for the take.
+   *  Without it, a recorder restarted in the background is fed silence (see
+   *  MixtapeRecordingService), so segmented recording is not safe. */
+  async function beginTake(): Promise<boolean> {
     currentTake += 1;
     takeSeqRef.current = currentTake;
     // A Stop left from an earlier take must not end this one.
     consumeStopRequest();
     const own = await startTakeService("Recording");
+    ownServiceRef.current = own;
     await setAudioModeAsync(own ? OWN_SERVICE_AUDIO_MODE : RECORDING_AUDIO_MODE);
     logEvent(own ? "take service held" : "take service unavailable, using expo-audio's");
+    return own;
   }
 
   /** Everything a take holds, released once it is saved — not at Stop, so
@@ -1053,6 +1075,22 @@ export default function RecordScreen() {
       // since mount, and without shouldPlayInBackground the recorder pauses
       // on screen-off.
       await beginTake();
+      await armSingle();
+    } catch (e: any) {
+      // The recorder may already be capturing: record() is near the top of
+      // armSingle and the keep-awake, wakelock and marker calls after it can
+      // all reject. Leaving it running meant audio going to a cache file with
+      // no marker and no library entry, and prepareToRecordAsync throwing for
+      // every later attempt until the app was restarted.
+      await stopRecorder().catch(() => {});
+      recordingRef.current = false;
+      endTake();
+      Alert.alert("Could not start", String(e?.message ?? e));
+    }
+  }
+
+  /** One continuous file. Runs after beginTake(); throws to its caller. */
+  async function armSingle() {
       await recorder.prepareToRecordAsync();
       preferExternalMic();
       // The recorder's own timer is the limit: it stops the file properly
@@ -1075,17 +1113,6 @@ export default function RecordScreen() {
       setPaused(false);
       startTick();
       warnIfLowSpace(durationH);
-    } catch (e: any) {
-      // The recorder may already be capturing: record() is at the top of this
-      // block and the keep-awake, wakelock and marker calls below it can all
-      // reject. Leaving it running meant audio going to a cache file with no
-      // marker and no library entry, and prepareToRecordAsync throwing for
-      // every later attempt until the app was restarted.
-      await stopRecorder().catch(() => {});
-      recordingRef.current = false;
-      endTake();
-      Alert.alert("Could not start", String(e?.message ?? e));
-    }
   }
 
   // ----- live (segmented) mode -----
@@ -1098,8 +1125,13 @@ export default function RecordScreen() {
     takeGenRef.current += 1;
     startPlaceCapture();
     // Same re-assert as start(): keeps segments recording with the screen off.
+    // Live needs its segments, so unlike a chunked take it cannot fall back to
+    // one file when the app's own service is refused; it can only say so,
+    // because every segment after the screen goes off would then be silent.
     try {
-      await beginTake();
+      if (!(await beginTake())) {
+        setWarning("Keep the screen on: Android refused this app's microphone service, so live recording stops capturing sound once the screen locks.");
+      }
     } catch {}
     await FileSystem.makeDirectoryAsync(SEGMENT_DIR, { intermediates: true }).catch(() => {});
     setLiveText("");
@@ -1705,7 +1737,18 @@ export default function RecordScreen() {
     micFallbackWarnedRef.current = false;
     takeGenRef.current += 1;
     startPlaceCapture();
-      await beginTake();
+      // Chunking restarts the recorder every few minutes, and in the
+      // background that restart is only allowed while the app's own
+      // microphone service is held. Without it every chunk after the screen
+      // goes off is a well-formed, entirely silent file: a three-hour take
+      // came back as its first three minutes, with the clock and the
+      // notification saying all was well. One continuous file never restarts,
+      // so it is safe without the service — record that instead.
+      if (!(await beginTake())) {
+        logEvent("start chunked: take service refused, recording one file instead");
+        await armSingle();
+        return;
+      }
       await FileSystem.makeDirectoryAsync(SEGMENT_DIR, { intermediates: true }).catch(() => {});
       segUris.current = [];
       segTextRef.current = [];
@@ -1727,7 +1770,10 @@ export default function RecordScreen() {
       warnIfLowSpace(durationH);
       recordSegment();
     } catch (e: any) {
+      // As in start(): armSingle may have left the recorder capturing.
+      await stopRecorder().catch(() => {});
       chunkedRef.current = false;
+      recordingRef.current = false;
       endTake();
       Alert.alert("Could not start", String(e?.message ?? e));
     }
