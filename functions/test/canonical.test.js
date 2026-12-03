@@ -351,6 +351,31 @@ test("retry reuses the first delivery's post-processing; foreign artifact is a h
   assert.equal((await docOf()).status, "processing");
 });
 
+// The refusal above is right, but nothing used to end it: every sweep
+// re-polled, saw "completed", re-entered the webhook and threw again, and the
+// 24 h escape sits on the other branch. The recording stayed "processing".
+test("a delivery the webhook keeps refusing ends as stuck after a day, not processing forever", async () => {
+  await reset();
+  const clock = { t: Date.parse("2026-11-01T10:00:00Z") };
+  const aai = fakeAai(); const c = build(aai, clock);
+  await c.createRecording(UID, { id: ID });
+  const gen = await uploadAudio();
+  await c.audioFinalized(UID, ID, gen);
+  const st = await c.maybeStart(UID, ID);
+  await bucket.file(`rec2/${UID}/${ID}/post-r1.json`).save("{}", { resumable: false, metadata: { metadata: { lockId: "x", aaiTranscriptId: "t1" } } });
+  aai.state.transcript = completed(gen);
+  clock.t += 3 * 3600 * 1000;
+  await assert.rejects(c.sweepOne(UID, ID), /different provenance/, "within the day it keeps failing closed");
+  assert.equal((await docOf()).status, "processing");
+  clock.t += 24 * 3600 * 1000;
+  const r = await c.sweepOne(UID, ID);
+  assert.equal(r.needsReview, st.lockId);
+  const d = await docOf();
+  assert.equal(d.status, "stuck");
+  assert.equal(d.attempts[st.lockId].state, "needs-review");
+  assert.match(d.attempts[st.lockId].error, /different provenance/);
+});
+
 test("first transcript keeps hand-set labels; re-transcription resets them", async () => {
   await reset();
   const aai = fakeAai(); const c = build(aai, { t: Date.parse("2026-10-25T12:00:00Z") });

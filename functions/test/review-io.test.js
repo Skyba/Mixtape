@@ -28,6 +28,21 @@ const decided = (extra = {}) => async () => ({
   flag: null, folder: null, ownerName: "Basile", ...extra,
 });
 
+// An ai-review label is a suggestion. It may point speakerId at the owner's
+// letter, but "are you in it" is the owner's own question: answering it turns
+// the recording green and the phone stops asking.
+test("commit: an ai-review match sets speakerId but does not answer meIncluded", async () => {
+  await seed();
+  const r = makeReview({ db, bucket, env: {}, canon, runner: async () => ({
+    labels: { A: { name: "Basile", by: "ai-review", evidence: "two signals" }, B: { name: "Erica", by: "ai-review", evidence: "two signals" } },
+    flag: null, folder: null, ownerName: "Basile",
+  }) });
+  await r.reviewOne(UID, ID);
+  const d = (await ref.get()).data();
+  assert.equal(d.speakerId, "A");
+  assert.equal(d.meIncluded, null, "a suggestion must not answer for the owner");
+});
+
 test("commit: settles the voices, sets the owner, clears the marker", async () => {
   await seed();
   const r = makeReview({ db, bucket, env: {}, canon, runner: decided() });

@@ -586,7 +586,25 @@ function makeCanonical({ db, bucket, fetchImpl, env, now, signer, isOwner }) {
     if (a.state === "submitted" && a.aaiTranscriptId && age(a.updatedAt) > SUBMITTED_STALE_MS) {
       const data = await (await doFetch(`${lib.AAI}/transcript/${a.aaiTranscriptId}`, { headers: { authorization: env.ASSEMBLYAI_KEY } })).json();
       if (data.status === "completed" || data.status === "error") {
-        return webhook({ uid, id, lockId: d.active, payload: { transcript_id: a.aaiTranscriptId, status: data.status, ...(data.error ? { error: data.error } : {}) } });
+        try {
+          return await webhook({ uid, id, lockId: d.active, payload: { transcript_id: a.aaiTranscriptId, status: data.status, ...(data.error ? { error: data.error } : {}) } });
+        } catch (e) {
+          // The webhook refuses some deliveries on purpose and fails closed
+          // — a post artifact carrying another attempt's provenance is one.
+          // That is right once, but nothing ever ended it: every sweep
+          // re-polled, saw "completed", re-entered and threw again, and the
+          // 24 h escape below is never reached on this branch. After the same
+          // 24 h, stop retrying and hand the recording to the owner as stuck,
+          // as a stale claim is above, instead of "processing" for good.
+          if (age(a.createdAt || a.updatedAt) <= SUBMITTED_DEAD_MS) throw e;
+          const lockId = d.active;
+          const r = await mutate(uid, id, (cur) => {
+            const at = cur.attempts[lockId];
+            if (!at || cur.active !== lockId || at.state !== "submitted") return null;
+            return { doc: { ...cur, status: "stuck", attempts: { ...cur.attempts, [lockId]: { ...at, state: "needs-review", updatedAt: iso(), error: String((e && e.message) || e).slice(0, 300) } } }, result: { needsReview: lockId } };
+          });
+          return r.result;
+        }
       }
       // Still not done a day after submit: AssemblyAI is not finishing it.
       if (age(a.createdAt || a.updatedAt) > SUBMITTED_DEAD_MS) {

@@ -522,7 +522,15 @@ function makeReview({ db, bucket, env, now, fetchImpl, canon, runner }) {
       if (ownerKey && !cur.speakerId && cur.meIncluded !== "no" && (cur.speakerKeys || []).includes(ownerKey)) {
         upd.speakerId = ownerKey;
         stamps.speakerId = t;
-        if (!cur.meIncluded) { upd.meIncluded = "yes"; stamps.meIncluded = t; }
+        // "Are you in it" is the owner's question, and any answer turns the
+        // recording green, after which the phone stops asking. An ai-review
+        // label is a suggestion — yellow, per the header — so it may point
+        // speakerId at a letter (ownerAttribution exports that as "likely",
+        // not "verified") but it must not answer for the owner. Only a label
+        // resting on the owner's own input may: by hand, or "auto", which is
+        // their record-time names plus a voice match.
+        const ownerBacked = ["user", "auto"].includes(labels[ownerKey].by);
+        if (!cur.meIncluded && ownerBacked) { upd.meIncluded = "yes"; stamps.meIncluded = t; }
       }
       if (result.levels) upd.levels = result.levels;
       upd.fieldsUpdatedAt = stamps;
