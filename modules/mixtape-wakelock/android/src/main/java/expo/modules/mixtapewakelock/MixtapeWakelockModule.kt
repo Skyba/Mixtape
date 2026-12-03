@@ -6,6 +6,7 @@ import android.content.Intent
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.AudioRecordingConfiguration
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -20,6 +21,10 @@ class MixtapeWakelockModule : Module() {
   private var wakeLock: PowerManager.WakeLock? = null
   private var recordingCallback: AudioManager.AudioRecordingCallback? = null
   private var lastSilenced = false
+  // Session ids already capturing when the watch started, i.e. not ours. See
+  // mineOnly: the callback is handed every app's recording, so without this
+  // another app's silencing is reported as ours.
+  private var baselineSessions: Set<Int> = emptySet()
   // Own thread, so the segment tick does not sit behind whatever else is
   // queued on the main looper.
   private var segThread: HandlerThread? = null
@@ -170,13 +175,18 @@ class MixtapeWakelockModule : Module() {
       ) {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         lastSilenced = false
+        baselineSessions = try {
+          am.activeRecordingConfigurations.map { it.clientAudioSessionId }.toSet()
+        } catch (e: Exception) {
+          emptySet()
+        }
         val cb = object : AudioManager.AudioRecordingCallback() {
           override fun onRecordingConfigChanged(
             configs: MutableList<AudioRecordingConfiguration>?
           ) {
             val silenced =
               if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-                configs?.any { it.isClientSilenced } ?: false
+                mineOnly(configs).any { it.isClientSilenced }
               else false
             if (silenced != lastSilenced) {
               lastSilenced = silenced
@@ -241,6 +251,7 @@ class MixtapeWakelockModule : Module() {
       }
       recordingCallback = null
       lastSilenced = false
+      baselineSessions = emptySet()
       null
     }
 
@@ -363,6 +374,44 @@ class MixtapeWakelockModule : Module() {
       segHandler = h
     }
     return h
+  }
+
+  /**
+   * The recording configurations plausibly belonging to this app.
+   *
+   * A non-privileged AudioRecordingCallback is not handed only its own
+   * recordings: RecordingActivityMonitor.dispatchCallbacks sends every active
+   * configuration, passed through AudioRecordingConfiguration.anonymizedCopy,
+   * which clears the uid and package name and nothing else. So the obvious
+   * `configs.any { it.isClientSilenced }` reports another app losing the
+   * microphone as this take losing it, and the recording screen then tells the
+   * user that nothing is being recorded while the take is perfectly fine.
+   *
+   * Identity has to be reconstructed, because expo-audio records through
+   * MediaRecorder, which — unlike AudioRecord — never exposes an audio session
+   * id, so there is no id of ours to compare against. What is left is
+   * difference: anything already capturing when the watch was armed is
+   * somebody else's, and the session that appears afterwards is the take. The
+   * watch is armed before the recorder starts, so the baseline is clean, and a
+   * segment roll gets a new session id, which this picks up for free.
+   *
+   * Narrowed further by source and format when that leaves anything, since a
+   * take is MIC at 44.1kHz mono: an unrelated app starting mid-take is then
+   * excluded too, unless it happens to record exactly the same way. A field
+   * that comes back unset is treated as a match rather than a mismatch.
+   */
+  private fun mineOnly(
+    configs: List<AudioRecordingConfiguration>?
+  ): List<AudioRecordingConfiguration> {
+    val fresh = (configs ?: return emptyList())
+      .filter { it.clientAudioSessionId !in baselineSessions }
+    val exact = fresh.filter {
+      val f = it.clientFormat
+      it.clientAudioSource == MediaRecorder.AudioSource.MIC &&
+        (f.sampleRate == 0 || f.sampleRate == 44100) &&
+        (f.channelCount == 0 || f.channelCount == 1)
+    }
+    return if (exact.isNotEmpty()) exact else fresh
   }
 
   private fun typeName(type: Int) = when (type) {
