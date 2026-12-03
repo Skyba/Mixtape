@@ -699,12 +699,15 @@ async function mergeAdmitted({ uid, segments, dest, ph, canonDest }) {
       // concatAudio's size ratio only catches a segment it was GIVEN failing
       // to merge. It cannot see a segment that is absent from the list: the
       // missing bytes are not in its total either, so the ratio is unchanged.
-      // A hole therefore used to merge clean and land on dest, which for a
-      // recording is create-only and permanent, and be transcribed as if it
-      // were the whole take. Recovery builds lists with holes on purpose
-      // (src/recover.ts drops an unfinalised tail and counts index gaps), so
-      // the gap is reported rather than refused — the caller stamps it on the
-      // recording as audioGaps instead of presenting a short take as complete.
+      // A hole therefore merges clean and lands on dest, which for a
+      // recording is create-only and permanent.
+      //
+      // This count is a backstop, not the main defence: the phone renumbers
+      // its segments seg0000..N on upload, so a hole it knows about never
+      // reaches here as one. The phone counts those itself and stamps them as
+      // audioGaps (LiveStopArgs.lostSegments). What this catches is a caller
+      // that sends a list with a hole in it — reported, not refused, since a
+      // short merge is still all the audio there is.
       await lib.concatAudio(ffmpegPath, local, out);
       const gaps = lib.segmentGaps(segments);
       // ffmpeg may have run for minutes; the freeze may have begun meanwhile.

@@ -474,6 +474,11 @@ export type LiveStopArgs = {
   /** Answered on the record screen. Absent only on builds that predate it. */
   meIncluded?: "yes" | "no";
   segmentUris: string[]; // local segment files, in order
+  /** Segments recorded but absent from segmentUris: a chunk whose file could
+   *  not be kept, or a hole recovery found. Stamped as audioGaps. The upload
+   *  renumbers segmentUris 0..n-1, so after this point nothing — the server's
+   *  merge included — can see that anything is missing. */
+  lostSegments?: number;
   liveText: string; // assembled plain-text transcript (no speakers)
   durationSeconds: number;
   speakers: string[];
@@ -685,6 +690,7 @@ async function stopLive(args: LiveStopArgs, recordedAt: string, id: string): Pro
             }
           : undefined,
       shareId: args.shareId,
+      ...(args.lostSegments ? { audioGaps: args.lostSegments } : {}),
       // The marker is about the audio, not about the connection: every
       // multi-segment take carries it until a merge lands, so a signed-out
       // save still keeps its segments and retryPendingMerges finishes it
@@ -987,7 +993,10 @@ async function retryMerges(settings: Settings): Promise<number> {
         mergeError: undefined,
         mergedInCloud: true,
         // Pieces lost before the join leave holes the owner must be told of.
-        ...(gaps ? { audioGaps: gaps } : {}),
+        // Added, not set: these are segments that were in the list and have
+        // since gone, a different loss from the lostSegments counted at
+        // stop, which were never in it. Setting would erase that record.
+        ...(gaps ? { audioGaps: (cur.audioGaps ?? 0) + gaps } : {}),
         mergeLocalPending: { id: mp.id, segments: mp.segments },
         transcriptStatus: cur.transcriptStatus === "none" ? "pending" : cur.transcriptStatus,
       }));

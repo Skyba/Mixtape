@@ -179,6 +179,11 @@ export async function importOrphanAudio(
       // import moment is certainly wrong.
       recordedAt: file.modTime ? new Date(file.modTime).toISOString() : undefined,
       segmentUris: file.segments,
+      // What listOrphanAudio worked out and then only ever showed in the
+      // list: index holes, plus the unfinished tail it left out of
+      // `segments`. Without this the recovered take merged clean and read as
+      // complete, since the upload renumbers what is left from zero.
+      lostSegments: (file.missing ?? 0) + (file.damaged ? 1 : 0),
       liveText: "",
       durationSeconds: 0,
       speakers: [],

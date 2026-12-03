@@ -429,6 +429,9 @@ export default function RecordScreen() {
   };
   // Guards re-entry into start() across its awaits; see start().
   const startingRef = useRef(false);
+  // Chunks of this take that were recorded and then could not be kept. They
+  // are not in segUris, so without this count the saved take reads as whole.
+  const lostSegRef = useRef(0);
   // Whether the app's own microphone service holds the current take. Decides
   // what an unexplained recorder finish means; see onRecStatusRef.
   const ownServiceRef = useRef(false);
@@ -886,6 +889,7 @@ export default function RecordScreen() {
   /** Per-take state every mode starts from. */
   function resetTakeState(mode: "single" | "chunked" | "live") {
     takeModeRef.current = mode;
+    lostSegRef.current = 0;
     takeStartRef.current = new Date().toISOString();
     startMsRef.current = monotonicMs();
     pausedRef.current = false;
@@ -1340,6 +1344,7 @@ export default function RecordScreen() {
         await markerRef.current();
       } catch (e: any) {
         logEvent(`seg${segUris.current.length} not kept, the take has a gap here: ${String(e?.message ?? e)}`);
+        lostSegRef.current += 1;
         dest = null;
       }
     }
@@ -1827,6 +1832,7 @@ export default function RecordScreen() {
       const rec = await processStopLive({
         recordedAt: startedAt ?? undefined,
         segmentUris: segUris.current,
+        lostSegments: lostSegRef.current,
         liveText: "",
         durationSeconds: seconds,
         speakers: resolveSpeakers(),
@@ -1894,6 +1900,7 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
       const rec = await processStopLive({
         recordedAt: startedAt ?? undefined,
         segmentUris: segUris.current,
+        lostSegments: lostSegRef.current,
         liveText: segTextRef.current.join(" "),
         durationSeconds: seconds,
         speakers: resolveSpeakers(),
