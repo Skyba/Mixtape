@@ -117,6 +117,31 @@ async function askOwner(ask, utterances, ownerName, profile, speakers) {
   return { key: back[out.label], quote, reason: String(out.reason || "").slice(0, 200) };
 }
 
+/**
+ * What the folder suggestion may show the model: each folder in use with up
+ * to three recent topics. Private recordings contribute neither their folder
+ * nor their topics. The suggestion is written as folderSuggestion, a
+ * CLIENT_FIELD readable by an API key meant to see nothing private, and its
+ * "why" is free text that can quote what the model was shown; the always-
+ * private folder list is server-only by firestore.rules.
+ *
+ * hasSelf is apart from that. The one-voice rule names "self", which is
+ * written into this file and so is no secret, and shows the model nothing; it
+ * only needs the folder to be in use. "self" is always private, so reading it
+ * from the filtered map switched the rule off.
+ */
+function folderCandidates(docs, isPrivate) {
+  const folders = Object.create(null);
+  let hasSelf = false;
+  for (const d of docs) {
+    if (d.folder === "self") hasSelf = true;
+    if (!d.folder || d.folder === "Inbox" || isPrivate(d)) continue;
+    folders[d.folder] = folders[d.folder] || [];
+    if (folders[d.folder].length < 3 && d.topic) folders[d.folder].push(d.topic.slice(0, 60));
+  }
+  return { folders, hasSelf };
+}
+
 async function askFolder(ask, utterances, names, folders) {
   const text = utterances.map((u) => `${names[u.speaker] || u.speaker}: ${u.text}`).join("\n").slice(0, 40000);
   const list = Object.entries(folders).map(([f, titles]) => `- ${f}${titles.length ? `: e.g. ${titles.join("; ")}` : ""}`).join("\n");
@@ -467,15 +492,8 @@ function makeReview({ db, bucket, env, now, fetchImpl, canon, runner }) {
       // alwaysPrivateFolders list is server-only by firestore.rules; without
       // this filter that route handed out its contents.
       const priv = await canon.alwaysPrivateFolders();
-      const folders = Object.create(null);
-      for (const s of snap.docs) {
-        const d = s.data();
-        if (!d.folder || d.folder === "Inbox") continue;
-        if (canon.isPrivateDoc(d, priv)) continue;
-        folders[d.folder] = folders[d.folder] || [];
-        if (folders[d.folder].length < 3 && d.topic) folders[d.folder].push(d.topic.slice(0, 60));
-      }
-      if (keys.length === 1 && folders.self) result.folder = { folder: "self", why: "one voice" };
+      const { folders, hasSelf } = folderCandidates(snap.docs.map((x) => x.data()), (d) => canon.isPrivateDoc(d, priv));
+      if (keys.length === 1 && hasSelf) result.folder = { folder: "self", why: "one voice" };
       else if (Object.keys(folders).length) {
         const names = Object.fromEntries(keys.map((k) => [k, (result.labels[k] || (doc.speakerLabels || {})[k] || {}).name || k]));
         result.folder = await askFolder(ask, utterances, names, folders);
@@ -579,4 +597,4 @@ function makeReview({ db, bucket, env, now, fetchImpl, canon, runner }) {
   return { reviewOne, sweep, run };
 }
 
-module.exports = { makeReview, decide, askNames };
+module.exports = { makeReview, decide, askNames, folderCandidates };

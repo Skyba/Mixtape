@@ -108,3 +108,22 @@ test("uploaded audio gets its waveform at once, and it reflects the audio", asyn
   await m.computeLevels.run({ data: { name, generation: gen } });
   assert.equal((await ref.get()).data().levels, null);
 });
+
+// The folder suggestion is written where a hidePrivate key can read it, so a
+// private recording must contribute neither its folder name nor its topics to
+// what the model is shown. The one-voice rule for "self" must survive that
+// filter: "self" is always private, and filtering first switched the rule off.
+test("folder suggestions never see private recordings, and one voice still finds self", () => {
+  const { folderCandidates } = require("../review.js");
+  const docs = [
+    { folder: "work", topic: "Quarterly planning" },
+    { folder: "therapy", topic: "Session about my father", private: true },
+    { folder: "self", topic: "Morning thoughts", private: true },
+    { folder: "Inbox", topic: "Unsorted" },
+  ];
+  const { folders, hasSelf } = folderCandidates(docs, (d) => d.private === true);
+  assert.deepEqual(Object.keys(folders), ["work"]);
+  assert.equal(JSON.stringify(folders).includes("father"), false, "no private topic reaches the prompt");
+  assert.equal(hasSelf, true, "the one-voice rule still knows self is in use");
+  assert.equal(folderCandidates([{ folder: "work" }], () => false).hasSelf, false);
+});
