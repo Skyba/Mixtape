@@ -546,6 +546,14 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
       Alert.alert("Not saved in the cloud", "The cloud refused an edit to this recording (shown at the top), so a new run would use the old settings. Discard it or send it again first.");
       return false;
     }
+    // A recording the cloud refused is never created there, so its edits
+    // wait behind it and being online changes nothing: the upload has to be
+    // retried first (shown above). Saying "once you are online" sent the
+    // owner to wait for something that would never happen.
+    if (q.pending && rec.syncError) {
+      Alert.alert("Not sent yet", "The cloud refused this recording's upload (shown above), so the change cannot reach it. Retry the upload first.");
+      return false;
+    }
     if (q.pending) {
       Alert.alert("Not sent yet", "The change is saved on the phone but has not reached the cloud, so a new run would use the old settings. Try again once you are online.");
       return false;
