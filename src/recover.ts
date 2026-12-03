@@ -1,5 +1,5 @@
 import * as FileSystem from "expo-file-system/legacy";
-import { listRecordings, audioPath } from "./recordings";
+import { listRecordings, audioPath, V2_ROOT } from "./recordings";
 import { processStop, processStopLive, isRecordingInProgress } from "./recordingFlow";
 import { peekPending } from "./pendingTake";
 import { INBOX, Recording, Settings } from "./types";
@@ -90,12 +90,21 @@ async function scan(dir: string, depth: number, out: CacheAudio[]): Promise<void
  * clears this cache when storage runs low, so anything listed here is on
  * borrowed time.
  *
- * Files whose size exactly matches a recording already saved are filtered out,
- * so the list only shows audio that would otherwise be lost.
+ * Files that are byte-for-byte a recording already saved, or a segment, are
+ * filtered out, so the list only shows audio that would otherwise be lost.
  */
 export async function listOrphanAudio(): Promise<CacheAudio[]> {
   const found: CacheAudio[] = [];
   await scanAll(found);
+  // What the local storage migration set aside: copies of a duplicated id,
+  // and recordings it could not identify. Nothing else in the app reads
+  // these folders, so a recording routed there had vanished from the library
+  // with no trace on screen. Listed here so it can be imported again; a copy
+  // that is byte-for-byte a saved recording is filtered out below as usual.
+  // Deliberately not part of scanAll: clearAllCacheAudio deletes whatever
+  // scanAll finds, and these are preserved copies, not reclaimable cache.
+  await scan(`${V2_ROOT}_dupes/`, 2, found);
+  await scan(`${V2_ROOT}_orphans/`, 1, found);
 
   // Collapse each live session's segments into one row, ordered by index.
   const sessions = new Map<string, { idx: number; f: CacheAudio }[]>();

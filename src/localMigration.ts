@@ -52,6 +52,12 @@ function targetName(ext: string, rev: number): string {
   return { ".m4a": "audio.m4a", ".json": "meta.json", ".txt": `r${rev}/transcript.txt`, ".aai.json": `r${rev}/utterances.aai.json` }[ext]!;
 }
 
+/** The group whose audio files are largest; the first one on a tie. */
+function mostAudio(gs: Group[]): Group {
+  const audio = (g: Group) => g.files.filter((f) => f.from.endsWith(".m4a")).reduce((n, f) => n + f.size, 0);
+  return gs.reduce((best, g) => (audio(g) > audio(best) ? g : best));
+}
+
 async function buildJournal(): Promise<Journal> {
   const groups: Group[] = [];
   const folders = (await FileSystem.readDirectoryAsync(ROOT)).filter((f) => !f.startsWith("_"));
@@ -72,7 +78,11 @@ async function buildJournal(): Promise<Journal> {
       let id: string | null = null;
       try {
         const raw = JSON.parse(await FileSystem.readAsStringAsync(`${dir}${base}.json`));
-        id = raw.id ?? null;
+        // The same fallback normalizeRecording gives the library. Older
+        // sidecars carry no id, and the library listed and played them under
+        // this one; reading only raw.id sent each of them to _orphans, where
+        // nothing shows it.
+        id = raw.id ?? raw.recordedAt ?? (raw.base != null ? String(raw.base) : null);
       } catch {}
       const g: Group = { key: `${folder}/${base}`, folder, base, id, files: [], target: id ? "canonical" : "orphan" };
       for (const f of names) {
@@ -86,13 +96,19 @@ async function buildJournal(): Promise<Journal> {
   const report: string[] = [];
   for (const [id, gs] of byId) {
     if (gs.length < 2) continue;
-    const chosen = decisions[id];
+    // The bundled decision table only knows the duplicates that existed when
+    // it was written. Any other used to demote every copy to _dupes, which
+    // nothing reads, so the recording vanished from the library — and the
+    // legacy folder move makes new ones (it writes the destination sidecar
+    // first and deletes the source last). Without a decision, keep the copy
+    // holding the most audio and preserve the rest.
+    const decided = decisions[id];
+    const keep = decided && gs.some((x) => x.key === decided) ? decided : mostAudio(gs).key;
     for (const g of gs) {
-      if (chosen && g.key === chosen) continue;
+      if (g.key === keep) continue;
       g.target = "dupe";
-      if (!chosen || !gs.some((x) => x.key === chosen)) report.push(`undecided duplicate ${id}: ${g.key} preserved under _dupes`);
+      report.push(`${decided ? "duplicate" : "undecided duplicate"} ${id}: kept ${keep}, ${g.key} preserved under _dupes`);
     }
-    if (!chosen || !gs.some((x) => x.key === chosen)) for (const g of gs) g.target = "dupe";
   }
   for (const g of groups) {
     const rev = 0;
