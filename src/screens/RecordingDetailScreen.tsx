@@ -1013,7 +1013,7 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
               <Text style={styles.actTxt}>Share text</Text>
             </TouchableOpacity>
             {!done && !pending && canRetry ? (
-              <TouchableOpacity style={[styles.act, styles.actPrimary]} disabled={!!rec.damaged || !!rec.mergePending} onPress={() => doTranscribe()}>
+              <TouchableOpacity style={[styles.act, styles.actPrimary]} disabled={!!rec.damaged || !!rec.mergePending || !!busy} onPress={() => doTranscribe()}>
                 <Text style={styles.actTxt}>{rec.mergePending ? "Finishing audio…" : stuck ? "Check with AssemblyAI" : "Transcribe"}</Text>
               </TouchableOpacity>
             ) : null}

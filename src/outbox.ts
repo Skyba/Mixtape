@@ -99,7 +99,13 @@ export async function recordEdit(
 export async function sendEdits(next: Recording): Promise<void> {
   if (!isFirebaseConfigured || !isSignedIn()) return;
   if (await isCanonical()) { replayOutbox().catch(() => {}); return; }
-  uploadRecording(next, { skipAudio: !!next.mergedInCloud }).catch(() => {});
+  // mergePending matters as much as mergedInCloud: while a live take's merge
+  // is still running, the local file is segment zero, and in the legacy phase
+  // mergeDest is the very object uploadRecording writes. A folder edit during
+  // that window could land after the merge and leave the cloud copy of a
+  // multi-hour take as its first segment. recordingFlow.ts guards both at its
+  // two call sites, each with a comment about this having already happened.
+  uploadRecording(next, { skipAudio: !!next.mergedInCloud || !!next.mergePending }).catch(() => {});
 }
 /** Both steps, for callers that have already written the sidecar. */
 export async function pushMeta(next: Recording, patch: Record<string, unknown>, expectedRevision?: number): Promise<void> {

@@ -238,9 +238,21 @@ export default function SettingsScreen() {
   }
 
   async function save() {
-    // Who you are comes from the cloud profile: keep what sync stored since.
+    // Write the fields this screen owns over whatever is stored now, rather
+    // than storing the snapshot `s` taken at mount. Two sources change
+    // settings behind this screen while it stays mounted: sync, for who you
+    // are, and the enrollment screen reached from the button below, which
+    // writes voiceEnrolledAt. Persisting the snapshot reverted the
+    // enrollment record whenever anything else here was saved afterwards.
     const cur = await getSettings();
-    await saveSettings({ ...s, ownerName: cur.ownerName, ownerBio: cur.ownerBio });
+    await saveSettings({
+      ...cur,
+      topicModel: s.topicModel,
+      uploadOnCellular: s.uploadOnCellular,
+      singleFileRecording: s.singleFileRecording,
+      assemblyAiKey: s.assemblyAiKey,
+      anthropicKey: s.anthropicKey,
+    });
     setSaved(true);
     setTimeout(() => setSaved(false), 2000);
   }

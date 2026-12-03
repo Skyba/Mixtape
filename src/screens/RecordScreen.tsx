@@ -413,6 +413,8 @@ export default function RecordScreen() {
     logEvent("stop from the notification");
     stop();
   };
+  // Guards re-entry into start() across its awaits; see start().
+  const startingRef = useRef(false);
   const stopRef = useRef<() => Promise<void>>(async () => {});
   stopRef.current = stop;
   const markerRef = useRef<() => Promise<void>>(async () => {});
@@ -890,7 +892,13 @@ export default function RecordScreen() {
       // Enforce the cap for both modes. In normal mode the native forDuration
       // cap normally fires first; this catches live mode and is a foreground
       // fallback. stop() routes to stopLive() when a live session is active.
-      if (secs >= durationRef.current * 3600) stop();
+      // stopRef, not stop: this interval's body keeps the closure of the
+      // render that started it, and stop() reads state — folder, language,
+      // privacy, tags, note, the speaker names — for everything it saves. The
+      // screen invites editing those during a take, and in live and chunked
+      // mode this tick is what enforces the cap, so the saved recording was
+      // getting the values as they stood when Start was tapped.
+      if (secs >= durationRef.current * 3600) stopRef.current();
     }, 1000);
   }
 
@@ -991,6 +999,23 @@ export default function RecordScreen() {
   }
 
   async function start() {
+    // isRecording is what hides the Start button, and it is set last, after
+    // three awaits (permission, battery, settings). Two taps in that window
+    // both ran: the second bumped the take sequence, failed on
+    // prepareToRecordAsync ("already prepared"), and its catch then ran
+    // endTake() against the take that was physically recording — releasing
+    // the service, the wakelock and keep-awake, and clearing
+    // recordingRef.current so Stop & save did nothing at all. The audio was
+    // unreachable except by killing the app.
+    if (startingRef.current) return;
+    startingRef.current = true;
+    try {
+      await startInner();
+    } finally {
+      startingRef.current = false;
+    }
+  }
+  async function startInner() {
     if (!(await micAllowed())) return;
     setWarning("");
     if (!(await batteryGate())) {
@@ -1051,6 +1076,12 @@ export default function RecordScreen() {
       startTick();
       warnIfLowSpace(durationH);
     } catch (e: any) {
+      // The recorder may already be capturing: record() is at the top of this
+      // block and the keep-awake, wakelock and marker calls below it can all
+      // reject. Leaving it running meant audio going to a cache file with no
+      // marker and no library entry, and prepareToRecordAsync throwing for
+      // every later attempt until the app was restarted.
+      await stopRecorder().catch(() => {});
       recordingRef.current = false;
       endTake();
       Alert.alert("Could not start", String(e?.message ?? e));
@@ -1459,13 +1490,39 @@ export default function RecordScreen() {
     await rollSegment(false);
   }
 
+  // Resume goes through the roll queue, so exactly one thing starts the next
+  // segment.
+  //
+  // pauseSegments flips the button to "Resume" at once but then awaits
+  // rollSegment, which stops the recorder and moves a chunk file — a second
+  // or more for a three-minute chunk. A tap inside that window used to arm a
+  // second chain: this function called recordSegment(), and the still-running
+  // doRollSegment saw pausedRef cleared and called it too. The second
+  // prepareToRecordAsync threw "already prepared", and its error path stopped
+  // the segment the other chain had just started, so that chunk was never
+  // moved into the segment dir and was lost — and the retry then reported
+  // "the external microphone stopped working", which had not happened.
+  //
+  // Clearing the pause only while a roll is in flight does not fix it: the
+  // roll's tail tests pausedRef before it clears rollingRef, so a tap landing
+  // between those two lines leaves both sides declining to start and the take
+  // silently stops. Instead pausedRef stays true until the roll has finished,
+  // which keeps the tail out of it, and the work is queued behind the roll so
+  // that this is the only starter.
   function resumeSegments() {
-    takeGenRef.current += 1;
     pausedMsRef.current += monotonicMs() - pauseStartRef.current;
-    pausedRef.current = false;
     setPaused(false);
     startTick();
-    recordSegment();
+    const next = rollQueueRef.current
+      .catch(() => {})
+      .then(() => {
+        // Paused again, or stopped, while this waited.
+        if (!pausedRef.current || !(liveOn.current || chunkedRef.current)) return;
+        takeGenRef.current += 1;
+        pausedRef.current = false;
+        recordSegment();
+      });
+    rollQueueRef.current = next.catch(() => {});
   }
 
   function resume() {

@@ -268,7 +268,13 @@ async function applySnapshot(snap: any): Promise<void> {
     if (data.stub) continue;
     const mine = byId.get(data.id);
     if (!mine) {
-      await writeMeta(normalizeRecording({ ...fromDoc(data), ...serverOwned(data), uploadStatus: "uploaded" }));
+      // No uploadStatus override here. fromDoc already derives it from
+      // d.audio and serverOwned only sets it when the server really has the
+      // audio; forcing "uploaded" told the phone a take was safe in the cloud
+      // when the document existed but d.audio did not. flushUploads only ever
+      // retries "pending", so the one copy of the audio stayed on the device
+      // and was never uploaded again, while the detail screen said uploaded.
+      await writeMeta(normalizeRecording({ ...fromDoc(data), ...serverOwned(data) }));
       changed++;
       if (data.current) needPull = true;
       continue;
