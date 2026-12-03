@@ -143,13 +143,24 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
   // What the review card's clips play: the local file, else the cloud copy.
   const [clipSource, setClipSource] = useState<string | null>(null);
   useEffect(() => {
+    // Runs overlap: downloading the audio flips isRemote while the cloud run
+    // is still waiting on its signed URL. Without this the cloud answer could
+    // land after the local one and win, recreating the player on the cloud
+    // copy — the position lost and offline playback broken until reopened.
+    let cancelled = false;
     (async () => {
       const local = await FileSystem.getInfoAsync(audioPath(rec)).catch(() => ({ exists: false }));
+      if (cancelled) return;
       // Joined in the cloud while the phone still holds the first segment:
       // play the whole recording from the cloud.
       if (local.exists && !rec.mergeLocalPending) return setClipSource(audioPath(rec));
-      try { setClipSource(await downloadUrlForPath(remoteCanonicalPath(rec.id, "audio.m4a"))); } catch { setClipSource(null); }
+      let url: string | null = null;
+      try { url = await downloadUrlForPath(remoteCanonicalPath(rec.id, "audio.m4a")); } catch {}
+      if (!cancelled) setClipSource(url);
     })();
+    return () => {
+      cancelled = true;
+    };
   }, [rec.id, isRemote, !!rec.mergeLocalPending]);
   // One player for the play bar, the voice lanes and the transcript, so all
   // three show the same position.

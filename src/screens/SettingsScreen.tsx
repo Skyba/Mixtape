@@ -237,6 +237,16 @@ export default function SettingsScreen() {
     );
   }
 
+  // A key is stored the moment it is set. The field's Set button used to
+  // change only this screen's state, and the Save button sits above the key
+  // fields, so a pasted key was lost on leaving unless the user also scrolled
+  // up and saved. Merged into what is stored, like save(), so it cannot
+  // revert anything another screen wrote meanwhile.
+  async function setKey(patch: Pick<Partial<Settings>, "assemblyAiKey" | "anthropicKey">) {
+    setS((cur) => ({ ...cur, ...patch }));
+    await saveSettings({ ...(await getSettings()), ...patch });
+  }
+
   async function save() {
     // Write the fields this screen owns over whatever is stored now, rather
     // than storing the snapshot `s` taken at mount. Two sources change
@@ -443,14 +453,14 @@ export default function SettingsScreen() {
       <Text style={styles.label}>AssemblyAI API key</Text>
       <MaskedKeyField
         value={s.assemblyAiKey}
-        onChangeText={(v) => setS({ ...s, assemblyAiKey: v })}
+        onChangeText={(v) => setKey({ assemblyAiKey: v })}
         placeholder="paste key"
       />
 
       <Text style={styles.label}>Anthropic API key (topic + summaries)</Text>
       <MaskedKeyField
         value={s.anthropicKey}
-        onChangeText={(v) => setS({ ...s, anthropicKey: v })}
+        onChangeText={(v) => setKey({ anthropicKey: v })}
         placeholder="paste key"
       />
 
