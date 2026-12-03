@@ -9,6 +9,24 @@ export type AudioInput = {
   channels: number[];
 };
 
+/**
+ * What this device's own MediaRecorder reports for amplitude, measured rather
+ * than inferred. `samples` are raw 0..32767 peaks, one per 200ms, with -1 for
+ * a read that threw. All zeroes means the hardware genuinely reports nothing
+ * and a live meter needs a different capture API; non-zero means expo-audio's
+ * -160.0 is a wrapper problem and a meter is cheap.
+ */
+export type MicProbe = {
+  samples: number[];
+  max: number;
+  nonZero: number;
+  threw: string | null;
+  error: string | null;
+  bytes: number;
+  sdk: number;
+  device: string;
+};
+
 type MixtapeWakelockEvents = {
   onRecordingSilenced: (event: { silenced: boolean }) => void;
   onSegmentDue: (event: { token: number }) => void;
@@ -29,6 +47,7 @@ declare class MixtapeWakelockModule extends NativeModule<MixtapeWakelockEvents> 
   isTakeServiceRunning(): boolean;
   hasActivity(): boolean;
   consumeStopRequest(): boolean;
+  probeMicLevels(durationMs: number): Promise<MicProbe>;
 }
 
 const mod = (() => {
@@ -231,5 +250,30 @@ export function onStopRequested(cb: () => void): () => void {
     return () => sub.remove();
   } catch {
     return () => {};
+  }
+}
+
+/**
+ * Records for `durationMs` on its own MediaRecorder and reports the raw
+ * amplitude readings. Takes the microphone, so it cannot run during a take —
+ * that returns `error` rather than hiding it. Null on a build without it.
+ */
+export async function probeMicLevels(
+  durationMs = 5000
+): Promise<MicProbe | null> {
+  try {
+    if (typeof (mod as any)?.probeMicLevels !== "function") return null;
+    return await mod!.probeMicLevels(durationMs);
+  } catch (e) {
+    return {
+      samples: [],
+      max: 0,
+      nonZero: 0,
+      threw: null,
+      error: String(e),
+      bytes: 0,
+      sdk: 0,
+      device: "",
+    };
   }
 }

@@ -243,6 +243,86 @@ class MixtapeWakelockModule : Module() {
       lastSilenced = false
       null
     }
+
+    // Why this exists: expo-audio reports metering of -160.0 dB on this phone
+    // while the files it writes measure -22 to -25 dBFS. In its recorder,
+    // -160.0 is not a measurement but the sentinel for maxAmplitude == 0, and
+    // the read is wrapped in a catch-all that turns a thrown exception into
+    // the same 0. So from JS the two cases are indistinguishable: a device
+    // whose MediaRecorder genuinely reports no amplitude, and one where the
+    // call is throwing. The first needs a different capture API to get a live
+    // level at all; the second is a wrapper bug and costs nothing to work
+    // around. This runs our own MediaRecorder with the same encoder settings
+    // as a real take and reports the raw numbers, so the question is settled
+    // by measurement instead of inference.
+    //
+    // Takes the microphone for its duration, so it cannot run during a take:
+    // that case returns the exception rather than hiding it, which is itself
+    // the answer.
+    AsyncFunction("probeMicLevels") { durationMs: Int, promise: Promise ->
+      val context = appContext.reactContext
+      if (context == null) {
+        promise.resolve(mapOf("error" to "no context"))
+      } else {
+        Thread {
+          val file = java.io.File(context.cacheDir, "mic-probe.m4a")
+          var recorder: android.media.MediaRecorder? = null
+          val samples = mutableListOf<Int>()
+          var error: String? = null
+          var threw: String? = null
+          try {
+            recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+              android.media.MediaRecorder(context)
+            } else {
+              @Suppress("DEPRECATION")
+              android.media.MediaRecorder()
+            }
+            recorder.setAudioSource(android.media.MediaRecorder.AudioSource.MIC)
+            recorder.setOutputFormat(android.media.MediaRecorder.OutputFormat.MPEG_4)
+            recorder.setAudioEncoder(android.media.MediaRecorder.AudioEncoder.AAC)
+            recorder.setAudioSamplingRate(44100)
+            recorder.setAudioChannels(1)
+            recorder.setAudioEncodingBitRate(128000)
+            recorder.setOutputFile(file.absolutePath)
+            recorder.prepare()
+            recorder.start()
+            // First read after start() is documented to be meaningless: it
+            // returns the peak since the recorder was created. Discard it so
+            // the samples are all real windows.
+            try { recorder.maxAmplitude } catch (e: Exception) {}
+            val until = SystemClock.elapsedRealtime() + durationMs.coerceIn(500, 20000)
+            while (SystemClock.elapsedRealtime() < until) {
+              Thread.sleep(200)
+              try {
+                samples.add(recorder.maxAmplitude)
+              } catch (e: Exception) {
+                if (threw == null) threw = "${e.javaClass.simpleName}: ${e.message}"
+                samples.add(-1)
+              }
+            }
+            recorder.stop()
+          } catch (e: Exception) {
+            error = "${e.javaClass.simpleName}: ${e.message}"
+          } finally {
+            try { recorder?.release() } catch (e: Exception) {}
+          }
+          val bytes = if (file.exists()) file.length() else 0L
+          try { file.delete() } catch (e: Exception) {}
+          promise.resolve(
+            mapOf(
+              "samples" to samples,
+              "max" to (samples.maxOrNull() ?: 0),
+              "nonZero" to samples.count { it > 0 },
+              "threw" to threw,
+              "error" to error,
+              "bytes" to bytes.toInt(),
+              "sdk" to Build.VERSION.SDK_INT,
+              "device" to "${Build.MANUFACTURER} ${Build.MODEL}"
+            )
+          )
+        }.start()
+      }
+    }
   }
 
   private fun checkStopIntent(intent: Intent) {

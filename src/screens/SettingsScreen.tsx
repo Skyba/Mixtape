@@ -30,7 +30,8 @@ import {
   signOutFirebase,
 } from "../firebase";
 import { uploadDebugLog } from "../firebase";
-import { exportLog, getLogText } from "../log";
+import { exportLog, getLogText, logEvent } from "../log";
+import { probeMicLevels } from "../../modules/mixtape-wakelock";
 import {
   listOrphanAudio,
   importOrphanAudio,
@@ -262,6 +263,39 @@ export default function SettingsScreen() {
   }
 
   const [updating, setUpdating] = useState(false);
+  // Settles whether a live level meter is possible on this phone at all. See
+  // probeMicLevels: expo-audio collapses "reports zero" and "the read threw"
+  // into the same -160.0, and the two have very different fixes.
+  const [probing, setProbing] = useState(false);
+  const runMicProbe = async () => {
+    if (isRecordingInProgress()) {
+      Alert.alert("Recording in progress", "Stop and save the recording first.");
+      return;
+    }
+    setProbing(true);
+    try {
+      const r = await probeMicLevels(5000);
+      if (!r) {
+        Alert.alert("Not in this build", "Install a build that includes the probe.");
+        return;
+      }
+      const line =
+        `device ${r.device} sdk ${r.sdk}\n` +
+        `samples ${r.samples.length}, non-zero ${r.nonZero}, max ${r.max}\n` +
+        `file ${r.bytes} bytes\n` +
+        (r.threw ? `threw ${r.threw}\n` : "") +
+        (r.error ? `error ${r.error}\n` : "") +
+        `raw ${r.samples.join(" ")}`;
+      logEvent(`mic probe ${line.replace(/\n/g, " | ")}`);
+      Alert.alert(
+        r.nonZero > 0 ? "Mic level works" : "No level from this mic",
+        line
+      );
+    } finally {
+      setProbing(false);
+    }
+  };
+
   async function checkForUpdate() {
     // Applying an update restarts the app, which ends a take without saving
     // it (or cuts off its save).
