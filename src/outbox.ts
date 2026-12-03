@@ -37,13 +37,32 @@ export type OutboxItem = {
   stuck?: boolean; // a conflict the server refused; needs a person, not a retry
 };
 
+/** For reads that only report: an unreadable queue counts as empty. */
 async function load(): Promise<OutboxItem[]> {
   try {
-    const raw = await AsyncStorage.getItem(KEY);
-    return raw ? (JSON.parse(raw) as OutboxItem[]) : [];
+    return await loadStrict();
   } catch {
     return [];
   }
+}
+/**
+ * For read-modify-write. Must not turn "could not read" into "empty": the
+ * write that follows would then persist a one-item queue over every unsent
+ * edit, with nothing logged and the status reporting, truthfully, zero
+ * pending. A failed read throws, so that mutation is refused and retried by
+ * its caller later. A value that reads but does not parse is set aside under
+ * its own key rather than overwritten, so it is never destroyed silently.
+ */
+async function loadStrict(): Promise<OutboxItem[]> {
+  const raw = await AsyncStorage.getItem(KEY);
+  if (!raw) return [];
+  try {
+    const v = JSON.parse(raw);
+    if (Array.isArray(v)) return v as OutboxItem[];
+  } catch {}
+  await AsyncStorage.setItem(`${KEY}.unreadable.${Date.now()}`, raw);
+  logEvent(`outbox: stored queue was unreadable (${raw.length} chars), set aside`);
+  return [];
 }
 async function save(items: OutboxItem[]): Promise<void> {
   await AsyncStorage.setItem(KEY, JSON.stringify(items));
@@ -52,7 +71,7 @@ let queueLock: Promise<unknown> = Promise.resolve();
 /** Read-modify-write of the queue, one at a time. */
 function mutateQueue<T>(fn: (items: OutboxItem[]) => T | Promise<T>): Promise<T> {
   const run = queueLock.then(async () => {
-    const items = await load();
+    const items = await loadStrict();
     const out = await fn(items);
     await save(items);
     return out;
@@ -155,6 +174,21 @@ export async function discardRefused(recordingId: string): Promise<void> {
   });
   const keys = dropped.flatMap((it) => Object.keys(it.patch));
   if (keys.length) await updateMeta(recordingId, (cur) => revertTo(cur, server, keys));
+  notify();
+}
+
+/**
+ * Forgets every queued edit for a recording that is being deleted. They can
+ * never be delivered — the server answers not-found — and nothing else would
+ * remove them: replay retried them for a day and then marked them stuck, the
+ * only screen that offers retry or discard needs the recording to exist, and
+ * discardRefused itself throws once the document is gone. So they stayed
+ * forever, holding outboxStatus at a non-zero "stuck" and growing the queue.
+ */
+export async function dropQueued(recordingId: string): Promise<void> {
+  await mutateQueue((items) => {
+    for (let i = items.length - 1; i >= 0; i--) if (items[i].recordingId === recordingId) items.splice(i, 1);
+  });
   notify();
 }
 

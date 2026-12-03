@@ -44,6 +44,7 @@ import {
 import { notify } from "./notifications";
 import { clearPending } from "./pendingTake";
 import { isCanonical, createRemote, uploadAudioOnce, retranscribeRemote, mergeAudioSegments, isNotFound, deleteRemote, beginUpload, endUpload, uploadInFlight } from "./cloud";
+import { dropQueued } from "./outbox";
 import { friendlyError } from "./errors";
 import { remoteCanonicalPath } from "./firebase";
 import { logEvent, getLogText } from "./log";
@@ -573,6 +574,9 @@ export async function deleteEverywhere(r: Recording, remoteOnly = false): Promis
   } else if (signed) {
     await deleteRemoteRecording(r).catch(() => {});
   }
+  // Queued edits for it can no longer be delivered; see dropQueued. After the
+  // server delete, so a refused delete above leaves them queued.
+  await dropQueued(r.id).catch(() => {});
   if (!remoteOnly) await deleteRecording(r);
 }
 
