@@ -132,33 +132,66 @@ export async function listOrphanAudio(): Promise<CacheAudio[]> {
     });
   }
 
-  const saved = new Set<number>();
   // Segments of a saved take still waiting on its merge (or on the download
   // of the merged file) are that take's audio, not lost audio: importing them
   // makes a second copy of the recording.
   const merging = await segmentsInUse();
+  // A cache file that is the original of something already kept — a saved
+  // recording, or a segment (each exists twice: our seg_* copy and the
+  // recorder's own file) — is not lost audio and is listed once. Size alone
+  // used to decide that, so a genuinely orphaned recording that happened to
+  // be the same size as a saved one, or as any segment, silently dropped out
+  // of the one list that could still recover it. Size is now only the cheap
+  // pre-filter; a match must also have the same bytes.
+  const kept = new Map<number, string[]>();
+  const addKept = (size: number, uri: string) => kept.set(size, [...(kept.get(size) ?? []), uri]);
   for (const r of await listRecordings()) {
     try {
       const i = await FileSystem.getInfoAsync(audioPath(r));
-      if (i.exists && i.size) saved.add(i.size);
+      if (i.exists && i.size) addKept(i.size, audioPath(r));
     } catch {
       /* missing audio — nothing to match against */
     }
   }
-  // Every segment exists twice: our seg_* copy and the recorder's own file it
-  // was copied from. Same bytes, same 20 seconds — list it once.
-  const segSizes = new Set<number>();
-  for (const g of grouped) for (const p of g.parts) segSizes.add(p.size);
+  for (const g of grouped) for (const p of g.parts) addKept(p.size, p.uri);
 
-  const keptSingles = singles.filter(
-    (f) => !saved.has(f.size) && !segSizes.has(f.size)
-  );
+  const keptSingles: CacheAudio[] = [];
+  for (const f of singles) {
+    let dup = false;
+    for (const other of kept.get(f.size) ?? []) {
+      if (other !== f.uri && (await sameBytes(f.uri, other, f.size))) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) keptSingles.push(f);
+  }
   for (const f of keptSingles) f.damaged = !(await isPlayable(f.uri, f.size));
 
   const lost = grouped.filter((g) => !g.segments?.some((u) => merging.has(u)));
   return [...keptSingles, ...lost.map(({ parts, ...g }) => g)].sort(
     (a, b) => b.modTime - a.modTime
   );
+}
+
+/**
+ * Whether two files of the same size hold the same audio, by their first and
+ * last 64 KiB: two different AAC recordings cannot share both. A read error
+ * answers no — listing a spare copy for recovery is harmless, and hiding
+ * audio that is really lost is the failure this guards against.
+ */
+async function sameBytes(a: string, b: string, size: number): Promise<boolean> {
+  const N = 65536;
+  const sample = async (uri: string) => {
+    const read = (position: number, length: number) =>
+      FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64, position, length });
+    return size <= 2 * N ? read(0, size) : (await read(0, N)) + "|" + (await read(size - N, N));
+  };
+  try {
+    return (await sample(a)) === (await sample(b));
+  } catch {
+    return false;
+  }
 }
 
 /**

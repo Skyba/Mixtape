@@ -1152,13 +1152,22 @@ export default function RecordScreen() {
     segMsRef.current = SEGMENT_MS;
     liveShareId.current = null;
     liveOn.current = true;
-    await activateKeepAwakeAsync();
+    // Not allowed to abort the take: there is no catch around this function,
+    // and a rejection here used to leave liveOn set with nothing recording.
+    await activateKeepAwakeAsync().catch(() => {});
     acquireWakelock();
     markRecording(true);
     setPaused(false);
     startTick();
     writeMarker();
     warnIfLowSpace(durationH);
+    // The microphone opens now, before the optional work below. It used to
+    // open last, after creating the live link — a network round trip with no
+    // timeout — so on a slow connection the screen said Recording and the
+    // clock ran while nothing was captured, and that time was still counted
+    // in the saved duration. The link is only needed once there is text to
+    // show, which is a whole segment away.
+    recordSegment();
 
     diarOnRef.current = false;
     if (diarizeOn) {
@@ -1188,7 +1197,6 @@ export default function RecordScreen() {
         setStatus("Couldn't create live link; recording anyway.");
       }
     }
-    recordSegment();
   }
 
   /** One attempt at starting the next segment. Throws if it will not start. */

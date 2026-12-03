@@ -124,7 +124,14 @@ class MixtapeWakelockModule : Module() {
           wakeLock?.setReferenceCounted(false)
         }
         if (wakeLock?.isHeld != true) {
-          wakeLock?.acquire(4 * 60 * 60 * 1000L) // 4h safety cap
+          // A leak cap, not a take limit: release() ends it at endTake. It
+          // was 4h while the record screen offers 5h and 10h takes, and when
+          // the app's own service is refused this is the only lock holding
+          // the CPU — past 4h a screen-off segmented take slept, the segment
+          // tick (a Handler on uptime, which stops in deep sleep) never fired,
+          // and the rest of the take went unrecorded. 12h matches the
+          // service's own lock in MixtapeRecordingService.
+          wakeLock?.acquire(12 * 60 * 60 * 1000L)
         }
       }
     }
