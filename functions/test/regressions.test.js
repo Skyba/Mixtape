@@ -73,3 +73,38 @@ test("GET /v1/recordings requires read:meta like every other route", async () =>
     assert.equal((await get(6)).status, 200, "a read:meta key still works");
   } finally { s.close(); }
 });
+
+// Waveforms used to appear only after the review pass. They are now computed
+// when the audio lands, from the real decoded file: 3 s of silence then 3 s
+// of tone must draw quiet-then-loud, which a stubbed field could not.
+test("uploaded audio gets its waveform at once, and it reflects the audio", async () => {
+  const fs = require("fs"), os = require("os"), path = require("path");
+  const { execFileSync } = require("child_process");
+  const ffmpegPath = require("ffmpeg-static");
+  await db.doc("config/migration").set({ phase: "canonical" });
+  const ID = "2026-12-03T10:00:00.000Z";
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "lv-")), "a.m4a");
+  execFileSync(ffmpegPath, ["-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=3",
+    "-f", "lavfi", "-i", "sine=frequency=440:duration=3:sample_rate=16000",
+    "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1", "-c:a", "aac", f]);
+  const name = `rec2/${UID}/${ID}/audio.m4a`;
+  const [file] = await admin.storage().bucket().upload(f, { destination: name });
+  const gen = String(file.metadata.generation);
+  const ref = db.collection("recordings").doc(UID).collection("items").doc(ID);
+  // As in production, the document may not record the audio yet.
+  await ref.set({ uid: UID, id: ID, deletedAt: null, status: "none" });
+  await m.computeLevels.run({ data: { name, generation: gen } });
+  const lv = (await ref.get()).data().levels;
+  assert.equal(lv.gen, gen);
+  assert.equal(lv.v.length, 400);
+  const ALPHA = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_";
+  const avg = (s) => [...s].reduce((n, ch) => n + ALPHA.indexOf(ch), 0) / s.length;
+  const quiet = avg(lv.v.slice(20, 180)), loud = avg(lv.v.slice(220, 380));
+  assert.ok(quiet < 5, `the silent half reads quiet (${quiet})`);
+  assert.ok(loud > 40, `the tone reads loud (${loud})`);
+
+  // Audio that is not the document's own is never described.
+  await ref.update({ levels: null, audio: { generation: "999" } });
+  await m.computeLevels.run({ data: { name, generation: gen } });
+  assert.equal((await ref.get()).data().levels, null);
+});

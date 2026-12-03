@@ -909,6 +909,46 @@ async function mutateSidecar(path, fn, { allowFrozen = false } = {}) {
 }
 
 
+// The loudness overview the phone draws above its play bar, computed as soon
+// as a recording's audio lands. It used to be a by-product of the review
+// pass only, so a take showed no waveform until it had been reviewed — and
+// the waveform is how the owner checks whether any stretch of a long take
+// recorded nothing. Covers merged takes too: the merge writes this object.
+//
+// Its own function because the decode is heavy: a five-hour take becomes a
+// ~600 MB temp file, and /tmp is memory in Cloud Functions, so it would not
+// survive startTranscription's 512 MiB. Sized like the review, which does
+// the same decode. The review still computes levels when they are missing
+// or stale, so a failure here only delays the waveform.
+exports.computeLevels = onObjectFinalized(
+  // Storage-trigger functions must run in the bucket's region (us-east1).
+  { region: "us-east1", memory: "2GiB", timeoutSeconds: 540 },
+  async (event) => {
+    const c = (event.data.name || "").match(/^rec2\/([^/]+)\/([^/]+)\/audio\.m4a$/);
+    if (!c || (await phase()) !== "canonical") return;
+    const [, uid, id] = c;
+    const gen = String(event.data.generation);
+    const ref = canon().docRef(uid, id);
+    const before = (await ref.get()).data();
+    if (before && before.levels && before.levels.gen === gen) return;
+    // Decoded before the transaction, not inside it: this can take minutes.
+    const voice = require("./voice");
+    const wav = await voice.decode(bkt().file(event.data.name));
+    let v;
+    try { v = voice.levels(wav); } finally { wav.close(); }
+    await admin.firestore().runTransaction(async (tx) => {
+      const d = (await tx.get(ref)).data();
+      // startTranscription fires on this same upload and records the audio
+      // on the document in parallel, so d.audio may not be set yet; only a
+      // different generation means these levels describe the wrong audio.
+      if (!d || d.deletedAt) return;
+      if (d.audio && String(d.audio.generation) !== gen) return;
+      if (d.levels && d.levels.gen === gen) return;
+      tx.update(ref, { levels: { gen, v } });
+    });
+  }
+);
+
 // Fires when a recording's meta .json is finalized. Only new, uploaded, but
 // untranscribed recordings ("pending") start a job — re-uploads and the
 // "processing"/"done" writes below are ignored, so it never loops or doubles.
