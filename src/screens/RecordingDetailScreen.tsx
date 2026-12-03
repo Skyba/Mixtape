@@ -1045,15 +1045,15 @@ export default function RecordingDetailScreen({ route, navigation }: Props) {
       <Modal visible={rerun} transparent animationType="fade" onRequestClose={() => setRerun(false)}>
         <TouchableOpacity style={styles.sheetBack} activeOpacity={1} onPress={() => setRerun(false)}>
           <TouchableOpacity activeOpacity={1} style={[styles.sheet, { padding: 18, paddingBottom: 18 + insets.bottom }]}>
-            <Text style={styles.sheetTxt}>How many people were speaking?</Text>
+            <Text style={styles.sheetTxt}>How many people were speaking? (auto lets the transcriber decide)</Text>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 24, marginVertical: 16 }}>
-              <TouchableOpacity style={styles.act} onPress={() => setRerunN((n) => Math.max(1, n - 1))}><Text style={styles.actTxt}>−</Text></TouchableOpacity>
-              <Text style={[styles.sheetTxt, { fontSize: 24, fontWeight: "700" }]}>{rerunN}</Text>
+              <TouchableOpacity style={styles.act} onPress={() => setRerunN((n) => Math.max(0, n - 1))}><Text style={styles.actTxt}>−</Text></TouchableOpacity>
+              <Text style={[styles.sheetTxt, { fontSize: 24, fontWeight: "700" }]}>{rerunN === 0 ? "auto" : rerunN}</Text>
               <TouchableOpacity style={styles.act} onPress={() => setRerunN((n) => n + 1)}><Text style={styles.actTxt}>+</Text></TouchableOpacity>
             </View>
             <Text style={styles.meta}>Transcribes the recording again with that many voices (about ${(((rec.audioDurationSec || rec.durationSeconds || 0) / 3600) * 0.12).toFixed(2)}). The new run gets new voices: the names you confirmed are passed on as hints, and you confirm the result once more.</Text>
             <TouchableOpacity style={[styles.act, styles.actPrimary, { marginTop: 14 }]} onPress={() => { setRerun(false); rerunWith(rerunN); }}>
-              <Text style={styles.actTxt}>Re-transcribe with {rerunN}</Text>
+              <Text style={styles.actTxt}>{rerunN === 0 ? "Re-transcribe, detect speakers" : `Re-transcribe with ${rerunN}`}</Text>
             </TouchableOpacity>
           </TouchableOpacity>
         </TouchableOpacity>
