@@ -343,12 +343,20 @@ function speakerIdentification(meta) {
 // A key that is neither a letter nor one of the candidate names becomes a
 // free letter again, so it renders as "Speaker X" instead of naming someone
 // who was never on the list.
-function anonymiseUnlisted(utterances, speakers) {
+function anonymiseUnlisted(utterances, speakers, mapping) {
   const named = new Set((speakers || []).filter((s) => !/^Speaker \d+$/.test(s)).map((s) => s.trim().toLowerCase()));
   const keys = [...new Set(utterances.map((u) => u.speaker))];
   const bad = keys.filter((k) => !/^[A-Z]$/.test(k) && !named.has(String(k).trim().toLowerCase()));
   if (!bad.length) return utterances;
-  const free = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("").filter((l) => !keys.includes(l));
+  // The letters the identification mapping already owns are not free. With
+  // speaker_identification on, AssemblyAI keys the utterances by NAME while
+  // the mapping stays keyed by LETTER, so there are no letters among the
+  // utterance keys at all and this used to hand out "A" — the very letter
+  // acceptSpeakerMapping was about to bind to a real participant. Every line
+  // of the unlisted voice was then rendered under that participant's name:
+  // the guard against attributing an unlisted name created a misattribution.
+  const taken = new Set([...keys, ...Object.keys(mapping || {})]);
+  const free = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("").filter((l) => !taken.has(l));
   const to = Object.fromEntries(bad.map((k, i) => [k, free[i] || `S${i + 1}`]));
   return utterances.map((u) => (u.speaker in to ? { ...u, speaker: to[u.speaker] } : u));
 }
@@ -490,9 +498,10 @@ function aaiRequestBody(meta, signedAudioUrl) {
 // identification when evidenced, else Claude's guess), rendered text, topic.
 async function postProcess(data, meta, env, fetchImpl) {
   const speakers = Array.isArray(meta.speakers) ? meta.speakers : [];
-  const utterances = anonymiseUnlisted(data.utterances || [], speakers);
+  const mapping = (((data.speech_understanding || {}).response || {}).speaker_identification || {}).mapping;
+  const utterances = anonymiseUnlisted(data.utterances || [], speakers, mapping);
   const identified = acceptSpeakerMapping(
-    (((data.speech_understanding || {}).response || {}).speaker_identification || {}).mapping,
+    mapping,
     utterances.map((u) => u.text).join(" "),
     speakers
   );
@@ -603,7 +612,33 @@ async function concatAudio(ffmpegPath, files, out) {
   return { size, total };
 }
 
+// How many segments are missing from a live segment list, by index.
+//
+// The names are recordings/<uid>/_live/<id>/segNNNN.m4a (src/firebase.ts
+// liveSegmentPath). A take's segments are numbered from 0 with no holes, so
+// anything else means audio that was recorded and then not handed to the
+// merge: a chunk whose move into the segment dir failed, or a tail that
+// recovery deliberately dropped because it was never finalised. concatAudio
+// cannot notice — a segment absent from its input is absent from its total
+// too, so the size ratio stays ~1 — hence this separate count.
+//
+// Returns 0 when the list is contiguous from its first index, and null when
+// the names do not parse, so an unknown layout is never reported as intact.
+function segmentGaps(paths) {
+  const idx = [];
+  for (const p of paths || []) {
+    const m = /\/seg(\d+)\.m4a$/.exec(String(p));
+    if (!m) return null;
+    idx.push(Number(m[1]));
+  }
+  if (!idx.length) return null;
+  idx.sort((a, b) => a - b);
+  // Indices below the first one present are lost too: the chain starts at 0.
+  return idx[0] + (idx[idx.length - 1] - idx[0] + 1 - idx.length);
+}
+
 module.exports = {
+  segmentGaps,
   AAI, AAI_RATE_PER_HOUR, LANG_CODES, LANG_NAMES, CLIENT_FIELDS, CREATE_ONLY_FIELDS, SYNCED_FIELDS,
   ownerAttribution, canonStamp, validField, validLabel, PatchError, applyPatch,
   renderTranscript, acceptSpeakerMapping, inferSpeakerMap, inferTopic, speakerIdentification, anthropic,

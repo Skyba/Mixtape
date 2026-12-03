@@ -56,10 +56,18 @@ exports.createApiKey = onCall({ region: "us-central1" }, async (req) => {
   const uid = await ownerOnly(req);
   const { label, scopes, includePrivate, expiresInDays } = req.data || {};
   const raw = "mxt_live_" + crypto.randomBytes(24).toString("hex");
-  const valid =
-    Array.isArray(scopes) && scopes.length
-      ? scopes.filter((s) => ALL_SCOPES.includes(s) || WRITE_SCOPES.includes(s))
-      : ALL_SCOPES;
+  // A misspelled scope used to be filtered out silently, leaving a key with
+  // no scopes at all — which read nothing except /recordings, whose gate was
+  // missing. Refuse the name instead of quietly minting a key that does not
+  // do what the caller asked.
+  if (scopes != null && !Array.isArray(scopes)) {
+    throw new HttpsError("invalid-argument", "scopes must be an array");
+  }
+  const unknown = (scopes || []).filter((s) => !ALL_SCOPES.includes(s) && !WRITE_SCOPES.includes(s));
+  if (unknown.length) {
+    throw new HttpsError("invalid-argument", "unknown scopes: " + unknown.join(", "));
+  }
+  const valid = Array.isArray(scopes) && scopes.length ? scopes : ALL_SCOPES;
   const days = Number(expiresInDays);
   if (expiresInDays != null && !(Number.isInteger(days) && days >= 1 && days <= 3650)) {
     throw new HttpsError("invalid-argument", "expiresInDays must be 1..3650");
@@ -72,7 +80,7 @@ exports.createApiKey = onCall({ region: "us-central1" }, async (req) => {
       ownerUid: uid,
       // An app without the private switch can't show what it got; the
       // label it lists says so.
-      label: (label || "API key") + (includePrivate === undefined ? " · skips private" : ""),
+      label: (label || "API key") + (includePrivate !== true ? " · skips private" : ""),
       scopes: valid,
       prefix: raw.slice(0, 16),
       hidePrivate: includePrivate !== true,
@@ -260,7 +268,7 @@ router.use(async (req, res, next) => {
   next();
 });
 
-router.get("/recordings", async (req, res) => {
+router.get("/recordings", requireScope("read:meta"), async (req, res) => {
   const since = req.query.since ? Date.parse(String(req.query.since)) : 0;
   if ((await phase()) === "canonical") {
     const folders = req.hidePrivate ? await canon().alwaysPrivateFolders() : [];
@@ -688,9 +696,17 @@ async function mergeAdmitted({ uid, segments, dest, ph, canonDest }) {
         local[i] = f;
       });
       const out = path.join(work, "merged.m4a");
-      // Refuses a merge that dropped a segment: nothing short ever reaches
-      // dest, which for a recording is create-only and permanent.
+      // concatAudio's size ratio only catches a segment it was GIVEN failing
+      // to merge. It cannot see a segment that is absent from the list: the
+      // missing bytes are not in its total either, so the ratio is unchanged.
+      // A hole therefore used to merge clean and land on dest, which for a
+      // recording is create-only and permanent, and be transcribed as if it
+      // were the whole take. Recovery builds lists with holes on purpose
+      // (src/recover.ts drops an unfinalised tail and counts index gaps), so
+      // the gap is reported rather than refused — the caller stamps it on the
+      // recording as audioGaps instead of presenting a short take as complete.
       await lib.concatAudio(ffmpegPath, local, out);
+      const gaps = lib.segmentGaps(segments);
       // ffmpeg may have run for minutes; the freeze may have begun meanwhile.
       if ((await phase()) !== ph) throw new HttpsError("unavailable", "migration phase changed; merge not written");
       try {
@@ -711,7 +727,7 @@ async function mergeAdmitted({ uid, segments, dest, ph, canonDest }) {
         const r = await canon().audioFinalized(uid, m[1]);
         if (r && (r.set || r.stub)) await canon().maybeStart(uid, m[1]);
       }
-      return { path: dest };
+      return { path: dest, segments: segments.length, gaps };
     } catch (e) {
       throw new HttpsError("internal", String((e && e.message) || e));
     } finally {

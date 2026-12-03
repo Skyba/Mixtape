@@ -33,8 +33,18 @@ const ASK_TOKENS = 16000;
 const VERSION = 1;
 
 const isPlaceholder = (s) => /^Speaker \d+$/.test(s || "");
-const lc = (s) => (s || "").trim().toLowerCase();
-const norm = (t) => (t || "").toLowerCase().replace(/[^a-z0-9à-ÿ]+/g, " ").trim();
+// NFC first: an enrolled voice file or a typed name can arrive decomposed
+// ("Jose" + combining acute) and would then never string-equal the composed
+// "Jose" in the speakers list, so the voiceprint silently never matched.
+const lc = (s) => (s || "").normalize("NFC").trim().toLowerCase();
+// Unicode-aware on purpose. This used to keep only [a-z0-9a-y], so for a name
+// or a transcript in any non-Latin script it returned the empty string — and
+// an empty needle makes every `includes` check pass. That turned three
+// separate quote-verification gates into no gate at all (a voice could be
+// labelled with a participant's name on a quote that proves nothing), while
+// at the same time killing the naming signal entirely, since an empty quote
+// never locates its line. Arabic is a language the app offers.
+const norm = (t) => (t || "").normalize("NFC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 const settled = (l) => !!l && (l.by === "user" || l.by === "auto");
 
 function anonymise(utterances) {
@@ -309,10 +319,17 @@ function makeReview({ db, bucket, env, now, fetchImpl, canon, runner }) {
   }
 
   // The names the owner has given most, across their recordings.
+  //
+  // Private recordings are left out. Whatever comes back here can be written
+  // as a label on a recording that a `hidePrivate` API key is allowed to
+  // read, so a name that only ever appears in a private conversation would
+  // leak out through the non-private one.
   async function usualNames(uid) {
     const snap = await db.collection("recordings").doc(uid).collection("items").where("deletedAt", "==", null).get();
+    const priv = await canon.alwaysPrivateFolders();
     const n = new Map();
     for (const s of snap.docs) {
+      if (canon.isPrivateDoc(s.data(), priv)) continue;
       for (const l of Object.values(s.data().speakerLabels || {})) {
         if (!settled(l) || !l.name || /^Other \(/.test(l.name)) continue;
         n.set(l.name, (n.get(l.name) || 0) + 1);
@@ -442,10 +459,19 @@ function makeReview({ db, bucket, env, now, fetchImpl, canon, runner }) {
     result.folder = null;
     if ((doc.folder || "Inbox") === "Inbox" && !doc.folderSuggestion) {
       const snap = await db.collection("recordings").doc(uid).collection("items").where("deletedAt", "==", null).get();
+      // Private recordings contribute neither their folder name nor their
+      // topics. The suggestion is written to the recording as
+      // folderSuggestion, which is a CLIENT_FIELD, so it is readable by an
+      // API key that is meant to see nothing private — and the model's "why"
+      // is free text that can quote the topics it was shown. The
+      // alwaysPrivateFolders list is server-only by firestore.rules; without
+      // this filter that route handed out its contents.
+      const priv = await canon.alwaysPrivateFolders();
       const folders = Object.create(null);
       for (const s of snap.docs) {
         const d = s.data();
         if (!d.folder || d.folder === "Inbox") continue;
+        if (canon.isPrivateDoc(d, priv)) continue;
         folders[d.folder] = folders[d.folder] || [];
         if (folders[d.folder].length < 3 && d.topic) folders[d.folder].push(d.topic.slice(0, 60));
       }
