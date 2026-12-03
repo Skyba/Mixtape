@@ -68,7 +68,8 @@
         }
       ],
       "expo-background-task",
-      "./modules/mixtape-wakelock/app.plugin.js"
+      "./modules/mixtape-wakelock/app.plugin.js",
+      "expo-asset"
     ],
     "extra": {
       "eas": {
