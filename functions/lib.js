@@ -73,8 +73,14 @@ function validField(f, v) {
   if (v === null) return ["note", "speakerId", "meIncluded", "shareId", "topic", "place", "inputName", "reviewFlag", "folderSuggestion"].includes(f);
   switch (f) {
     case "folder": return typeof v === "string" && /^(?!\.)(?!_)[^/\\]{1,80}$/.test(v) && v !== "..";
-    case "speakers": return Array.isArray(v) && v.every((x) => typeof x === "string");
-    case "tags": return Array.isArray(v) && v.every((x) => typeof x === "string");
+    // Bounded, unlike before: the speakers list goes into the AssemblyAI
+    // request and verbatim into a Claude prompt, and either list could grow a
+    // document toward Firestore's 1 MiB limit, after which the recording can
+    // no longer be written at all. Generous on purpose — applyPatch throws on
+    // an invalid field, so a bound below real data would make the phone's
+    // next edit to that recording fail; the archive's largest is 25 speakers.
+    case "speakers": return Array.isArray(v) && v.length <= 50 && v.every((x) => typeof x === "string" && x.length <= 100);
+    case "tags": return Array.isArray(v) && v.length <= 50 && v.every((x) => typeof x === "string" && x.length <= 60);
     case "private": return typeof v === "boolean";
     case "note": return typeof v === "string" && v.length <= 2000;
     case "speakerId": return typeof v === "string" && /^[^.\s/][^./]{0,39}$/.test(v);

@@ -241,10 +241,18 @@ function apiView(d) {
   // ("" or "Auto" = detect) is kept apart as languageChoice.
   return { ...rest, language: lib.shownLanguage(d), languageChoice: d.language || "" };
 }
+// A 500's detail goes to the function log, never to the caller. Storage and
+// Firestore errors carry full object paths, and a folder name is exactly the
+// part that is private; the public Ask endpoint returned them to anyone.
+function send500(res, where, e) {
+  console.error(where, String((e && (e.stack || e.message)) || e));
+  res.status(500).json({ error: "internal error" });
+}
 // Serializes a canonical error into an HTTP response.
 function sendCanonError(res, e) {
   const status = { "invalid-argument": 400, "not-found": 404, "failed-precondition": 409, unavailable: 503, "permission-denied": 403 }[e.code] || 500;
   if (status === 503) res.set("Retry-After", "60");
+  if (status === 500) return send500(res, "canon", e);
   res.status(status).json({ error: e.message, ...(e.extra || {}) });
 }
 const isCanonError = (e) => e && e.code && typeof e.code === "string" && e.extra !== undefined;
@@ -407,7 +415,7 @@ router.patch("/meta", requireScope("write:meta"), async (req, res) => {
     } catch (e) {
       if (e instanceof PatchError) return res.status(e.status).json({ error: e.message, ...e.extra });
       if (isCanonError(e)) return sendCanonError(res, e);
-      return res.status(500).json({ error: String((e && e.message) || e) });
+      return send500(res, "PATCH /meta", e);
     }
   }
   if (ph !== "legacy") { res.set("Retry-After", "60"); return res.status(503).json({ error: "migration in progress" }); }
@@ -436,7 +444,7 @@ router.patch("/meta", requireScope("write:meta"), async (req, res) => {
     if (!r.saved && !applied.includes("folder")) return res.json({ applied, ...r.meta });
   } catch (e) {
     if (e instanceof PatchError) return res.status(e.status).json({ error: e.message, ...e.extra });
-    return res.status(500).json({ error: String((e && e.message) || e) });
+    return send500(res, "PATCH /meta legacy", e);
   }
   try {
     const newFolder = String(meta.folder || q.folder);
@@ -478,7 +486,7 @@ router.patch("/meta", requireScope("write:meta"), async (req, res) => {
     }
     res.json({ applied, ...meta, folder: newFolder, base: q.base });
   } catch (e) {
-    res.status(500).json({ error: String((e && e.message) || e) });
+    send500(res, "PATCH /meta legacy move", e);
   }
 });
 
@@ -846,7 +854,7 @@ exports.askSonnet = onRequest(
       }
       res.json({ answer: data.content?.[0]?.text || "No response." });
     } catch (e) {
-      res.status(500).json({ error: String((e && e.message) || e) });
+      send500(res, "askSonnet", e);
     }
   }
 );
@@ -1237,8 +1245,7 @@ exports.transcriptionWebhook = onRequest(
       await lockRef.set({ status: "done" }, { merge: true }).catch(() => {});
       res.status(200).json({ ok: true });
     } catch (e) {
-      console.error("transcriptionWebhook", String((e && e.message) || e));
-      res.status(500).json({ error: String((e && e.message) || e) });
+      send500(res, "transcriptionWebhook", e);
     }
   }
 );
