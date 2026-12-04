@@ -534,6 +534,21 @@ export default function SettingsScreen() {
 
       <TouchableOpacity
         style={[styles.updateBtn, { marginTop: 10 }]}
+        onPress={runMicProbe}
+        disabled={probing}
+      >
+        {probing ? (
+          <ActivityIndicator color="#fff" />
+        ) : (
+          <>
+            <Ionicons name="pulse-outline" size={18} color="#fff" />
+            <Text style={styles.saveTxt}>Test microphone level</Text>
+          </>
+        )}
+      </TouchableOpacity>
+
+      <TouchableOpacity
+        style={[styles.updateBtn, { marginTop: 10 }]}
         onPress={() => setIconsOpen((v) => !v)}
       >
         <Ionicons
