@@ -1,5 +1,6 @@
 import { markPending, clearPending } from "../pendingTake";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import ActivityStrip, { Bucket, NowLevel } from "../components/ActivityStrip";
 import {
   Alert,
   ScrollView,
@@ -114,12 +115,15 @@ const RECORDING_OPTIONS = {
   isMeteringEnabled: true,
 };
 
-// NOTE: getStatus().metering is not usable as a silence check here. A 30-minute
-// take whose segments all measured -22 to -25 dBFS in the file reported -160.0
-// at every probe, so acting on it switched a working dongle to the built-in mic
-// on the first boundary. The level is still logged, to see whether it ever
-// becomes meaningful, but nothing decides anything on it. isClientSilenced,
-// which is a real signal, still covers the case of another app taking the mic.
+// NOTE: getStatus().metering is Android's MediaRecorder.getMaxAmplitude, the
+// peak SINCE THE PREVIOUS READ, and the first read of a new recorder is 0 by
+// definition — which expo-audio reports as -160.0. The segment probe below
+// reads once per segment, so it only ever made first reads: a 30-minute take
+// whose segments measured -22 to -25 dBFS logged -160.0 at every one, and
+// acting on that switched a working dongle to the built-in mic. A probe of
+// this phone's recorder (Settings, Test microphone level) gives real levels
+// from the second read on. The live meter therefore primes each recorder and
+// samples continuously; the boundary probe is still not acted on.
 // There is deliberately no settle delay before re-preparing. It was a guess at
 // the USB failure, it did not fix it, and it was a JS setTimeout sitting in the
 // roll path — which React Native suspends in the background, defeating the
@@ -128,6 +132,13 @@ const RECORDING_OPTIONS = {
 // How long after a segment starts to look at its level. Long enough for the
 // route to settle, short enough to lose one segment rather than a session.
 const SEG_PROBE_MS = 2000;
+// The activity strip's bucket, and how often the meter samples while the
+// screen is on. React Native runs no timers in the background, so screen-off
+// stretches have no samples and show as unknown rather than as quiet.
+const BUCKET_MS = 30000;
+/** -60..0 dBFS as 0..1; expo-audio's -160 (a zero read) is 0. */
+const dbLevel = (db: number) => Math.max(0, Math.min(1, (db + 60) / 60));
+const METER_MS = 250;
 // Single-file mode has no boundary to notice a dead recorder at, so the file
 // itself is the evidence: a take once wrote 7 minutes of a 2-hour session and
 // reported the full duration, and nothing saw it. Checked on the native tick,
@@ -429,6 +440,16 @@ export default function RecordScreen() {
   };
   // Guards re-entry into start() across its awaits; see start().
   const startingRef = useRef(false);
+  // The activity strip: level samples per 30 s bucket of active time, and
+  // the stretches Android cut the mic. Cuts are kept as intervals because
+  // their events still arrive with the screen off, when no sampling runs.
+  const meter = useRef<ReturnType<typeof setInterval> | null>(null);
+  const samplesRef = useRef(new Map<number, { sum: number; n: number; zero: number }>());
+  const cutsRef = useRef<{ from: number; to: number | null }[]>([]);
+  const cutNowRef = useRef(false);
+  const nowRef = useRef<{ level: number; at: number }>({ level: 0, at: 0 });
+  const primedForRef = useRef(-1);
+  const primedAtRef = useRef(0);
   // Chunks of this take that were recorded and then could not be kept. They
   // are not in segUris, so without this count the saved take reads as whole.
   const lostSegRef = useRef(0);
@@ -580,6 +601,13 @@ export default function RecordScreen() {
       watchSilence((silenced) => {
         logEvent(`mic silenced=${silenced}`);
         if (!isRecordingInProgress()) return;
+        const at = activeMs();
+        if (silenced && !cutNowRef.current) cutsRef.current.push({ from: at, to: null });
+        if (!silenced) {
+          const last = cutsRef.current[cutsRef.current.length - 1];
+          if (last && last.to == null) last.to = at;
+        }
+        cutNowRef.current = silenced;
         setWarning((w) =>
           silenced
             ? "Nothing is being recorded: Android has cut the microphone (another app has it, or a call is running). Keep Mixtape on screen; the take records silence until then."
@@ -889,6 +917,11 @@ export default function RecordScreen() {
   /** Per-take state every mode starts from. */
   function resetTakeState(mode: "single" | "chunked" | "live") {
     takeModeRef.current = mode;
+    samplesRef.current = new Map();
+    cutsRef.current = [];
+    cutNowRef.current = false;
+    nowRef.current = { level: 0, at: 0 };
+    primedForRef.current = -1;
     lostSegRef.current = 0;
     takeStartRef.current = new Date().toISOString();
     startMsRef.current = monotonicMs();
@@ -904,10 +937,72 @@ export default function RecordScreen() {
   function stopTick() {
     if (tick.current) clearInterval(tick.current);
     tick.current = null;
+    if (meter.current) clearInterval(meter.current);
+    meter.current = null;
   }
+
+  /** One level reading into the current bucket. */
+  function sampleLevel() {
+    if (pausedRef.current || rollingRef.current) return;
+    let st;
+    try {
+      st = recorder.getStatus();
+    } catch {
+      return;
+    }
+    if (!st.isRecording || typeof st.metering !== "number") return;
+    // A new recorder's first read is 0 by definition: take it and drop it.
+    // Each segment is a new recorder; a single take is one for its length.
+    // Reads keep coming back 0 for a few hundred ms after that while the
+    // recorder starts delivering audio (the Settings probe shows it), so the
+    // first 600 ms are dropped too, or every segment boundary would read as a
+    // moment of silence.
+    const recId = liveOn.current || chunkedRef.current ? segArmedAtRef.current : startMsRef.current;
+    if (primedForRef.current !== recId) {
+      primedForRef.current = recId;
+      primedAtRef.current = monotonicMs();
+      return;
+    }
+    if (monotonicMs() - primedAtRef.current < 600) return;
+    const db = st.metering;
+    const amp = db <= -159 ? 0 : Math.pow(10, db / 20);
+    const b = Math.floor(activeMs() / BUCKET_MS);
+    const cur = samplesRef.current.get(b) ?? { sum: 0, n: 0, zero: 0 };
+    cur.sum += amp;
+    cur.n += 1;
+    if (amp === 0) cur.zero += 1;
+    samplesRef.current.set(b, cur);
+    nowRef.current = { level: dbLevel(db), at: monotonicMs() };
+  }
+
+  /** The take so far, one entry per 30 s of active time. */
+  function buildBuckets(): Bucket[] {
+    const ms = activeMs();
+    const n = Math.floor(ms / BUCKET_MS) + 1;
+    const out: Bucket[] = [];
+    for (let i = 0; i < n; i++) {
+      const from = i * BUCKET_MS, to = Math.min(ms, from + BUCKET_MS);
+      const sm = samplesRef.current.get(i);
+      out.push({
+        // Averaged as amplitude, not as dB, so one silent read does not
+        // drag a stretch of speech down to nothing.
+        level: sm && sm.n ? dbLevel(20 * Math.log10(sm.sum / sm.n || 1e-8)) : null,
+        cut: cutsRef.current.some((c) => c.from < to && (c.to ?? ms) > from),
+        dead: !!sm && sm.n >= 4 && sm.zero === sm.n,
+      });
+    }
+    return out;
+  }
+
+  // Stable, so the strip's own 250 ms poll is not restarted every render.
+  const readNow = useCallback((): NowLevel => {
+    const fresh = monotonicMs() - nowRef.current.at < 1500;
+    return { level: fresh ? nowRef.current.level : null, cut: cutNowRef.current };
+  }, []);
 
   function startTick() {
     stopTick();
+    meter.current = setInterval(sampleLevel, METER_MS);
     tick.current = setInterval(() => {
       // The take's own clock, not a JS counter, so the timer stays correct
       // when the JS engine was suspended; and not the recorder's duration,
@@ -2069,6 +2164,7 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
               ? "paused"
               : `auto-stops in ${fmt(Math.max(0, durationH * 3600 - elapsed))}`}
           </Text>
+          <ActivityStrip buckets={buildBuckets()} readNow={readNow} />
           <Text style={styles.metaLine}>adjust anything below — live</Text>
           {warning ? <Text style={styles.warning}>{warning}</Text> : null}
         </View>
