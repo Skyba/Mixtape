@@ -31,6 +31,7 @@ type MixtapeWakelockEvents = {
   onRecordingSilenced: (event: { silenced: boolean }) => void;
   onSegmentDue: (event: { token: number }) => void;
   onStopRequested: (event: {}) => void;
+  onMeterTick: (event: {}) => void;
 };
 
 declare class MixtapeWakelockModule extends NativeModule<MixtapeWakelockEvents> {
@@ -276,4 +277,29 @@ export async function probeMicLevels(
       device: "",
     };
   }
+}
+
+/**
+ * A native clock for sampling the recorder's level, which keeps ticking with
+ * the screen off where a JS interval is paused. Returns an unsubscribe that
+ * also stops the clock. A no-op on a build that predates it, where screen-off
+ * stretches simply stay unsampled.
+ */
+export function meterTick(intervalMs: number, cb: () => void): () => void {
+  const m = mod as any;
+  if (typeof m?.startMeterTick !== "function") return () => {};
+  let sub: { remove(): void } | undefined;
+  try {
+    sub = m.addListener("onMeterTick", () => cb());
+    m.startMeterTick(Math.round(intervalMs));
+  } catch {
+    sub?.remove();
+    return () => {};
+  }
+  return () => {
+    try {
+      m.stopMeterTick();
+    } catch {}
+    sub?.remove();
+  };
 }

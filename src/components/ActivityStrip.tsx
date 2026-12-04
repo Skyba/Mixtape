@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 
 /**
  * One 30-second stretch of the take.
@@ -35,18 +35,40 @@ function color(b: Bucket): string {
   return b.level < 0.15 ? COLOR.quiet : COLOR.ok;
 }
 
+const BUCKET_S = 30;
+const clock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+
+/** What one bar means, for the line shown when it is tapped. */
+function explain(b: Bucket, fromS: number, toS: number): string {
+  const when = `${clock(fromS)}–${clock(toS)}`;
+  if (b.cut) return `${when} · Android cut the microphone here: this stretch recorded silence`;
+  if (b.dead) return `${when} · the recorder wrote pure digital silence here`;
+  if (b.level == null) return `${when} · screen was off, so the level was not sampled (cuts still show red)`;
+  return `${when} · sound captured, level ${Math.round(b.level * 100)}%${b.level < 0.15 ? " (quiet)" : ""}`;
+}
+
+const KEY = "Each bar is 30 s, newest on the right. Green: sound · dark: quiet · red: mic cut · amber: pure silence · grey: screen off. Tap a bar for details.";
+
 /**
  * The take so far, as 30-second bars that always show the whole of it:
  * bars narrow as it grows rather than scrolling the start away, since "was
- * the first hour fine?" is the question two hours in. A cut stretch is red
- * at full height whatever its level; a stretch with no samples is a low
- * grey bar, honest that it is unknown rather than quiet. Beside it, the level
- * right now, polled by this component alone so the screen does not re-render
- * four times a second.
+ * the first hour fine?" is the question two hours in. They grow from the
+ * right, so the newest sits beside the level-now bar. A cut stretch is red at
+ * full height whatever its level; a stretch with no samples is a low grey
+ * bar, honest that it is unknown rather than quiet. No standing legend: a tap
+ * on a bar says what it is, a tap elsewhere says what the colours mean. The
+ * level now is polled by this component alone, so the screen does not
+ * re-render four times a second.
  */
 export default function ActivityStrip({ buckets, readNow }: { buckets: Bucket[]; readNow: () => NowLevel }) {
   const [width, setWidth] = useState(0);
   const [now, setNow] = useState<NowLevel>({ level: null, cut: false });
+  const [info, setInfo] = useState<string | null>(null);
+  useEffect(() => {
+    if (!info) return;
+    const t = setTimeout(() => setInfo(null), 5000);
+    return () => clearTimeout(t);
+  }, [info]);
 
   useEffect(() => {
     const t = setInterval(() => setNow(readNow()), 250);
@@ -59,14 +81,21 @@ export default function ActivityStrip({ buckets, readNow }: { buckets: Bucket[];
   const barW = shown.length ? Math.max(BAR_MIN, Math.min(BAR_MAX, width / shown.length)) : BAR_MAX;
   const gap = barW >= 4 ? 1 : 0;
 
-  const cutCount = buckets.filter((b) => b.cut || b.dead).length;
-  const unknown = buckets.filter((b) => b.level == null && !b.cut && !b.dead).length;
   const nowH = now.cut ? 1 : now.level ?? 0;
+
+  // Bars are anchored right, so the empty part of the strip is on the left.
+  const onStrip = (x: number) => {
+    const offset = width - shown.length * barW;
+    const i = Math.floor((x - offset) / barW);
+    if (i < 0 || i >= shown.length) return setInfo(KEY);
+    const fromS = i * per * BUCKET_S;
+    setInfo(explain(shown[i], fromS, Math.min(buckets.length, (i + 1) * per) * BUCKET_S));
+  };
 
   return (
     <View style={styles.wrap}>
       <View style={styles.row}>
-        <View style={styles.strip} onLayout={(e) => setWidth(e.nativeEvent.layout.width)}>
+        <Pressable style={styles.strip} onLayout={(e) => setWidth(e.nativeEvent.layout.width)} onPress={(e) => onStrip(e.nativeEvent.locationX)}>
           {shown.map((b, i) => {
             const h = b.cut || b.dead ? 1 : b.level == null ? 0.12 : Math.max(0.06, b.level);
             return (
@@ -76,19 +105,15 @@ export default function ActivityStrip({ buckets, readNow }: { buckets: Bucket[];
               />
             );
           })}
-        </View>
-        <View style={styles.nowBox}>
+        </Pressable>
+        <Pressable
+          style={styles.nowBox}
+          onPress={() => setInfo(now.cut ? "Now: Android has cut the microphone" : now.level == null ? "Now: no level (paused, between segments, or screen just turned on)" : `Now: level ${Math.round(now.level * 100)}%`)}
+        >
           <View style={{ height: Math.max(2, nowH * HEIGHT), width: 10, borderRadius: 2, backgroundColor: now.cut ? COLOR.cut : now.level == null ? COLOR.unknown : nowH < 0.15 ? COLOR.quiet : COLOR.ok }} />
-        </View>
+        </Pressable>
       </View>
-      <Text style={[styles.legend, cutCount ? styles.legendBad : null]}>
-        {cutCount
-          ? `${cutCount * 30 >= 60 ? `${Math.round((cutCount * 30) / 60)} min` : `${cutCount * 30} s`} with the mic cut or silent (red/amber)`
-          : now.level == null && !now.cut
-            ? "level shows while the screen is on"
-            : "each bar is 30 s · grey = screen was off"}
-        {cutCount && unknown ? " · grey = screen was off" : ""}
-      </Text>
+      {info ? <Text style={styles.info}>{info}</Text> : null}
     </View>
   );
 }
@@ -96,8 +121,7 @@ export default function ActivityStrip({ buckets, readNow }: { buckets: Bucket[];
 const styles = StyleSheet.create({
   wrap: { alignSelf: "stretch", marginTop: 14 },
   row: { flexDirection: "row", alignItems: "flex-end" },
-  strip: { flex: 1, height: HEIGHT, flexDirection: "row", alignItems: "flex-end", overflow: "hidden" },
+  strip: { flex: 1, height: HEIGHT, flexDirection: "row", alignItems: "flex-end", justifyContent: "flex-end", overflow: "hidden" },
   nowBox: { width: 18, height: HEIGHT, alignItems: "center", justifyContent: "flex-end", marginLeft: 6 },
-  legend: { color: "#6b7280", fontSize: 11, marginTop: 4, textAlign: "center" },
-  legendBad: { color: "#f87171" },
+  info: { color: "#9aa0a6", fontSize: 12, marginTop: 6, textAlign: "center", lineHeight: 17 },
 });

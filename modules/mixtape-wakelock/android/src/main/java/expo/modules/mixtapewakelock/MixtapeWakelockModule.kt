@@ -31,6 +31,8 @@ class MixtapeWakelockModule : Module() {
   private var segHandler: Handler? = null
   private var segRunnable: Runnable? = null
   private var segSeq = 0
+  // The activity strip's sampling clock; see startMeterTick.
+  private var meterRunnable: Runnable? = null
   // Set when the notification's Stop opened the app; read once by JS, which
   // may not be listening yet when the activity is recreated.
   private var stopRequested = false
@@ -38,7 +40,7 @@ class MixtapeWakelockModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("MixtapeWakelock")
 
-    Events("onRecordingSilenced", "onSegmentDue", "onStopRequested")
+    Events("onRecordingSilenced", "onSegmentDue", "onStopRequested", "onMeterTick")
 
     // Must be called with the app on screen: that is the only moment Android
     // lets a microphone foreground service start. Resolves false when it was
@@ -242,7 +244,36 @@ class MixtapeWakelockModule : Module() {
       null
     }
 
+    // The record screen samples the recorder's level for its activity strip.
+    // A JS interval cannot do it with the screen off: React Native pauses its
+    // timers in the background, so every screen-off stretch read as unknown.
+    // JS still runs when a native event arrives — that is how segments roll
+    // with the screen off — and the read itself is one synchronous call, so a
+    // native tick is all that was missing. On the segment thread, which the
+    // take's wakelock keeps running.
+    Function("startMeterTick") { intervalMs: Int ->
+      val h = ensureSegHandler()
+      meterRunnable?.let { h.removeCallbacks(it) }
+      val every = intervalMs.coerceIn(250, 10000).toLong()
+      val r = object : Runnable {
+        override fun run() {
+          this@MixtapeWakelockModule.sendEvent("onMeterTick", mapOf<String, Any>())
+          h.postDelayed(this, every)
+        }
+      }
+      meterRunnable = r
+      h.postDelayed(r, every)
+      null
+    }
+
+    Function("stopMeterTick") {
+      meterRunnable?.let { segHandler?.removeCallbacks(it) }
+      meterRunnable = null
+      null
+    }
+
     OnDestroy {
+      meterRunnable?.let { segHandler?.removeCallbacks(it) }
       segRunnable?.let { segHandler?.removeCallbacks(it) }
       segThread?.quitSafely()
       segThread = null

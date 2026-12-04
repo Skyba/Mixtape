@@ -91,6 +91,7 @@ import {
   consumeStopRequest,
   onStopRequested,
   monotonicMs,
+  meterTick,
 } from "../../modules/mixtape-wakelock";
 
 const SEGMENT_MS = 20000; // live segment length
@@ -444,6 +445,8 @@ export default function RecordScreen() {
   // the stretches Android cut the mic. Cuts are kept as intervals because
   // their events still arrive with the screen off, when no sampling runs.
   const meter = useRef<ReturnType<typeof setInterval> | null>(null);
+  // The native tick that keeps sampling with the screen off; its stop.
+  const meterNative = useRef<(() => void) | null>(null);
   const samplesRef = useRef(new Map<number, { sum: number; n: number; zero: number }>());
   const cutsRef = useRef<{ from: number; to: number | null }[]>([]);
   const cutNowRef = useRef(false);
@@ -939,6 +942,8 @@ export default function RecordScreen() {
     tick.current = null;
     if (meter.current) clearInterval(meter.current);
     meter.current = null;
+    meterNative.current?.();
+    meterNative.current = null;
   }
 
   /** One level reading into the current bucket. */
@@ -1003,6 +1008,9 @@ export default function RecordScreen() {
   function startTick() {
     stopTick();
     meter.current = setInterval(sampleLevel, METER_MS);
+    // Once a second from native, which still runs with the screen off.
+    // sampleLevel reads only refs, so the closure captured here stays right.
+    meterNative.current = meterTick(1000, sampleLevel);
     tick.current = setInterval(() => {
       // The take's own clock, not a JS counter, so the timer stays correct
       // when the JS engine was suspended; and not the recorder's duration,
