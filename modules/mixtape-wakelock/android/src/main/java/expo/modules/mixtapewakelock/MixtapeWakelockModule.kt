@@ -6,6 +6,10 @@ import android.content.Intent
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.AudioRecordingConfiguration
+import android.media.AudioFormat
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
@@ -308,6 +312,20 @@ class MixtapeWakelockModule : Module() {
     // Takes the microphone for its duration, so it cannot run during a take:
     // that case returns the exception rather than hiding it, which is itself
     // the answer.
+    // Loudness of a finished audio file, per window: the mean square of its
+    // decoded samples, one value per windowMs (the last window is partial and
+    // its length is lastMs). The record screen measures each chunk as soon as
+    // it is closed, which shows what was actually written to disk rather than
+    // what the microphone was reporting live — and covers stretches where no
+    // live reading was taken. A separate thread: a three-minute chunk decodes
+    // well under a second, but not on the JS or main thread.
+    AsyncFunction("measureAudio") { uri: String, windowMs: Int, promise: Promise ->
+      Thread {
+        val path = if (uri.startsWith("file://")) android.net.Uri.parse(uri).path ?: uri else uri
+        promise.resolve(measure(path, windowMs.coerceIn(100, 60000)))
+      }.start()
+    }
+
     AsyncFunction("probeMicLevels") { durationMs: Int, promise: Promise ->
       val context = appContext.reactContext
       if (context == null) {
@@ -356,6 +374,9 @@ class MixtapeWakelockModule : Module() {
             try { recorder?.release() } catch (e: Exception) {}
           }
           val bytes = if (file.exists()) file.length() else 0L
+          // Self-test of measureAudio on a file this probe just recorded, so
+          // one tap on the phone shows whether chunk decoding works there.
+          val decoded = if (error == null && bytes > 0) measure(file.absolutePath, 1000) else null
           try { file.delete() } catch (e: Exception) {}
           promise.resolve(
             mapOf(
@@ -366,7 +387,9 @@ class MixtapeWakelockModule : Module() {
               "error" to error,
               "bytes" to bytes.toInt(),
               "sdk" to Build.VERSION.SDK_INT,
-              "device" to "${Build.MANUFACTURER} ${Build.MODEL}"
+              "device" to "${Build.MANUFACTURER} ${Build.MODEL}",
+              "fileDb" to (decoded?.get("ms") as? List<*>)?.map { m -> Math.round(10 * Math.log10((m as Double) + 1e-10)) },
+              "fileError" to decoded?.get("error")
             )
           )
         }.start()
@@ -450,6 +473,106 @@ class MixtapeWakelockModule : Module() {
         (f.channelCount == 0 || f.channelCount == 1)
     }
     return if (exact.isNotEmpty()) exact else fresh
+  }
+
+  /**
+   * Decodes an AAC/MP4 file and returns mean squares per window, as
+   * {ms: List<Double>, windowMs, lastMs, sampleRate, channels} or {error}.
+   * The standard extractor → decoder loop; output may be 16-bit or float PCM
+   * depending on the decoder, and both are handled.
+   */
+  private fun measure(path: String, windowMs: Int): Map<String, Any?> {
+    var ex: MediaExtractor? = null
+    var codec: MediaCodec? = null
+    try {
+      ex = MediaExtractor()
+      ex.setDataSource(path)
+      var track = -1
+      for (i in 0 until ex.trackCount) {
+        if (ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) { track = i; break }
+      }
+      if (track < 0) return mapOf("error" to "no audio track")
+      ex.selectTrack(track)
+      val inFmt = ex.getTrackFormat(track)
+      var rate = inFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+      var channels = inFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+      var isFloat = false
+      val dec = MediaCodec.createDecoderByType(inFmt.getString(MediaFormat.KEY_MIME)!!)
+      codec = dec
+      dec.configure(inFmt, null, null, 0)
+      dec.start()
+      val out = ArrayList<Double>()
+      var acc = 0.0
+      var count = 0L
+      fun perWindow() = rate.toLong() * channels * windowMs / 1000
+      var window = perWindow()
+      val info = MediaCodec.BufferInfo()
+      var inputDone = false
+      var outputDone = false
+      var idle = 0
+      while (!outputDone) {
+        if (!inputDone) {
+          val ib = dec.dequeueInputBuffer(10000)
+          if (ib >= 0) {
+            val buf = dec.getInputBuffer(ib)!!
+            val n = ex.readSampleData(buf, 0)
+            if (n < 0) {
+              dec.queueInputBuffer(ib, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+              inputDone = true
+            } else {
+              dec.queueInputBuffer(ib, 0, n, ex.sampleTime, 0)
+              ex.advance()
+            }
+          }
+        }
+        val ob = dec.dequeueOutputBuffer(info, 10000)
+        if (ob >= 0) {
+          idle = 0
+          val buf = dec.getOutputBuffer(ob)!!
+          buf.position(info.offset)
+          buf.limit(info.offset + info.size)
+          buf.order(java.nio.ByteOrder.LITTLE_ENDIAN)
+          if (isFloat) {
+            val fb = buf.asFloatBuffer()
+            while (fb.hasRemaining()) {
+              val v = fb.get().toDouble()
+              acc += v * v; count++
+              if (count >= window) { out.add(acc / count); acc = 0.0; count = 0 }
+            }
+          } else {
+            val sb = buf.asShortBuffer()
+            while (sb.hasRemaining()) {
+              val v = sb.get() / 32768.0
+              acc += v * v; count++
+              if (count >= window) { out.add(acc / count); acc = 0.0; count = 0 }
+            }
+          }
+          dec.releaseOutputBuffer(ob, false)
+          if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
+        } else if (ob == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+          val f = dec.outputFormat
+          rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+          channels = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+          isFloat = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+            f.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
+            f.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT
+          window = perWindow()
+        } else if (inputDone && ++idle > 500) {
+          // Five seconds with no output after the input ended: a decoder that
+          // never signals end of stream must not hold this thread forever.
+          break
+        }
+      }
+      val lastMs = if (count > 0) count * 1000.0 / (rate.toDouble() * channels) else 0.0
+      if (count > 0) out.add(acc / count)
+      return mapOf("ms" to out, "windowMs" to windowMs, "lastMs" to lastMs, "sampleRate" to rate, "channels" to channels)
+    } catch (e: Exception) {
+      return mapOf("error" to "${e.javaClass.simpleName}: ${e.message}")
+    } finally {
+      try { codec?.stop() } catch (e: Exception) {}
+      try { codec?.release() } catch (e: Exception) {}
+      try { ex?.release() } catch (e: Exception) {}
+    }
   }
 
   private fun typeName(type: Int) = when (type) {

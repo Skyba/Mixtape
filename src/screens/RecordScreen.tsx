@@ -92,6 +92,7 @@ import {
   onStopRequested,
   monotonicMs,
   meterTick,
+  measureAudio,
 } from "../../modules/mixtape-wakelock";
 
 const SEGMENT_MS = 20000; // live segment length
@@ -139,6 +140,11 @@ const SEG_PROBE_MS = 2000;
 const BUCKET_MS = 30000;
 /** -60..0 dBFS as 0..1; expo-audio's -160 (a zero read) is 0. */
 const dbLevel = (db: number) => Math.max(0, Math.min(1, (db + 60) / 60));
+// The live meter reads peaks (getMaxAmplitude); a measured chunk gives RMS,
+// the waveform's measure. Speech peaks sit well above its RMS, so without
+// this a bar would visibly drop when its chunk is measured. Provisional: the
+// Settings probe records both on the same audio, to calibrate it.
+const PEAK_OVER_RMS_DB = 12;
 const METER_MS = 250;
 // Single-file mode has no boundary to notice a dead recorder at, so the file
 // itself is the evidence: a take once wrote 7 minutes of a 2-hour session and
@@ -452,6 +458,10 @@ export default function RecordScreen() {
   const cutNowRef = useRef(false);
   const nowRef = useRef<{ level: number; at: number }>({ level: 0, at: 0 });
   const primedForRef = useRef(-1);
+  // Levels measured from each chunk's saved file, per 30 s bucket (mean
+  // squares of whole seconds), and where each chunk began in take time.
+  const fileLvRef = useRef(new Map<number, { sum: number; n: number; zero: number }>());
+  const segStartRef = useRef(new Map<number, number>());
   const primedAtRef = useRef(0);
   // Chunks of this take that were recorded and then could not be kept. They
   // are not in segUris, so without this count the saved take reads as whole.
@@ -925,6 +935,8 @@ export default function RecordScreen() {
     cutNowRef.current = false;
     nowRef.current = { level: 0, at: 0 };
     primedForRef.current = -1;
+    fileLvRef.current = new Map();
+    segStartRef.current = new Map();
     lostSegRef.current = 0;
     takeStartRef.current = new Date().toISOString();
     startMsRef.current = monotonicMs();
@@ -977,7 +989,35 @@ export default function RecordScreen() {
     cur.n += 1;
     if (amp === 0) cur.zero += 1;
     samplesRef.current.set(b, cur);
-    nowRef.current = { level: dbLevel(db), at: monotonicMs() };
+    nowRef.current = { level: dbLevel(db - PEAK_OVER_RMS_DB), at: monotonicMs() };
+  }
+
+  /**
+   * Reads a closed chunk's saved file and files its loudness under the take's
+   * 30 s buckets. Runs inside the roll, so with the screen off too, and
+   * shows what was actually written — a chunk that came out empty reads as
+   * silence here even if the live meter looked fine. Not awaited: the roll
+   * must not wait on it, and a result arriving after the take ended (or
+   * after a newer take began) is dropped.
+   */
+  function measureChunk(uri: string, index: number) {
+    const start = segStartRef.current.get(index);
+    if (start == null) return;
+    const take = takeStartRef.current;
+    measureAudio(uri, 1000, (why) => logEvent(`seg${index} level not measured: ${why}`)).then((m) => {
+      if (!m || takeStartRef.current !== take) return;
+      m.ms.forEach((ms, k) => {
+        const len = k === m.ms.length - 1 && m.lastMs ? m.lastMs : m.windowMs;
+        const b = Math.floor((start + k * m.windowMs + len / 2) / BUCKET_MS);
+        const cur = fileLvRef.current.get(b) ?? { sum: 0, n: 0, zero: 0 };
+        cur.sum += ms;
+        cur.n += 1;
+        // Below -90 dBFS: a decoded AAC silence is not exactly 0 (about
+        // -100 dB of codec residue), and no real room is anywhere near it.
+        if (ms < 1e-9) cur.zero += 1;
+        fileLvRef.current.set(b, cur);
+      });
+    });
   }
 
   /** The take so far, one entry per 30 s of active time. */
@@ -988,11 +1028,20 @@ export default function RecordScreen() {
     for (let i = 0; i < n; i++) {
       const from = i * BUCKET_MS, to = Math.min(ms, from + BUCKET_MS);
       const sm = samplesRef.current.get(i);
+      const fl = fileLvRef.current.get(i);
+      const cut = cutsRef.current.some((c) => c.from < to && (c.to ?? ms) > from);
+      // What the file holds beats what the meter saw live: it is the audio
+      // that will be kept. Its level is RMS, the same measure as the waveform
+      // on the recording's page, so the two agree.
+      if (fl && fl.n) {
+        out.push({ level: dbLevel(10 * Math.log10(fl.sum / fl.n || 1e-10)), cut, dead: fl.n >= 4 && fl.zero === fl.n });
+        continue;
+      }
       out.push({
         // Averaged as amplitude, not as dB, so one silent read does not
         // drag a stretch of speech down to nothing.
-        level: sm && sm.n ? dbLevel(20 * Math.log10(sm.sum / sm.n || 1e-8)) : null,
-        cut: cutsRef.current.some((c) => c.from < to && (c.to ?? ms) > from),
+        level: sm && sm.n ? dbLevel(20 * Math.log10(sm.sum / sm.n || 1e-8) - PEAK_OVER_RMS_DB) : null,
+        cut,
         dead: !!sm && sm.n >= 4 && sm.zero === sm.n,
       });
     }
@@ -1401,6 +1450,7 @@ export default function RecordScreen() {
       } catch {}
       if (stale()) return;
       segArmedAtRef.current = monotonicMs();
+      segStartRef.current.set(index, activeMs());
       const token = ++segTokenRef.current;
       // Native tick first: it fires with the app backgrounded, which the JS
       // timer does not. The setTimeout stays only as the path for a build that
@@ -1452,6 +1502,7 @@ export default function RecordScreen() {
       try {
         await FileSystem.moveAsync({ from: uri, to: dest });
         segUris.current.push(dest);
+        measureChunk(dest, segUris.current.length - 1);
         await markerRef.current();
       } catch (e: any) {
         logEvent(`seg${segUris.current.length} not kept, the take has a gap here: ${String(e?.message ?? e)}`);

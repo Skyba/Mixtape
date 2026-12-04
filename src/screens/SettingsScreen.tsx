@@ -307,6 +307,7 @@ export default function SettingsScreen() {
         `file ${r.bytes} bytes\n` +
         (r.threw ? `threw ${r.threw}\n` : "") +
         (r.error ? `error ${r.error}\n` : "") +
+        (r.fileDb ? `file decode dB/s ${r.fileDb.join(" ")}\n` : r.fileError ? `file decode failed: ${r.fileError}\n` : "") +
         `raw ${r.samples.join(" ")}`;
       logEvent(`mic probe ${line.replace(/\n/g, " | ")}`);
       Alert.alert(

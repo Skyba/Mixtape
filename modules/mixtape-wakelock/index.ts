@@ -25,7 +25,15 @@ export type MicProbe = {
   bytes: number;
   sdk: number;
   device: string;
+  /** The probe's own file decoded by measureAudio, dBFS per second: a
+   *  self-test of chunk measurement. Absent on builds without it. */
+  fileDb?: number[] | null;
+  fileError?: string | null;
 };
+
+/** A finished audio file's loudness: mean square per window, the last one
+ *  partial (lastMs long). */
+export type AudioMeasure = { ms: number[]; windowMs: number; lastMs: number };
 
 type MixtapeWakelockEvents = {
   onRecordingSilenced: (event: { silenced: boolean }) => void;
@@ -49,6 +57,7 @@ declare class MixtapeWakelockModule extends NativeModule<MixtapeWakelockEvents> 
   hasActivity(): boolean;
   consumeStopRequest(): boolean;
   probeMicLevels(durationMs: number): Promise<MicProbe>;
+  measureAudio(uri: string, windowMs: number): Promise<AudioMeasure & { error?: string }>;
 }
 
 const mod = (() => {
@@ -302,4 +311,28 @@ export function meterTick(intervalMs: number, cb: () => void): () => void {
     } catch {}
     sub?.remove();
   };
+}
+
+/**
+ * Decodes a finished audio file natively and returns its loudness per window.
+ * Null on a build without the function or when decoding failed; the reason
+ * goes to onError so the caller can log it.
+ */
+export async function measureAudio(
+  uri: string,
+  windowMs: number,
+  onError?: (why: string) => void
+): Promise<AudioMeasure | null> {
+  try {
+    if (typeof (mod as any)?.measureAudio !== "function") return null;
+    const r = await mod!.measureAudio(uri, Math.round(windowMs));
+    if (r.error || !Array.isArray(r.ms)) {
+      onError?.(r.error ?? "no data");
+      return null;
+    }
+    return r;
+  } catch (e) {
+    onError?.(String(e));
+    return null;
+  }
 }
