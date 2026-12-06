@@ -55,6 +55,7 @@ import { alwaysPrivate } from "../placement";
 import { capturePlace } from "../place";
 import type { Place } from "../place";
 import { notify } from "../notifications";
+import { getBtMics, setBtMics } from "../micChoice";
 import { Preset, deletePreset, getPresets, savePreset } from "../presets";
 import {
   transcribeClipText,
@@ -79,6 +80,11 @@ import {
   acquireWakelock,
   externalInput,
   listAudioInputs,
+  isBluetooth,
+  hasCallMic,
+  startCallMic,
+  stopCallMic,
+  recordingInput,
   releaseWakelock,
   watchSilence,
   cancelSegment,
@@ -297,6 +303,21 @@ export default function RecordScreen() {
   const [routed, setRouted] = useState<{ name: string; ext: boolean } | null>(
     null
   );
+  // Bluetooth devices picked as the mic, by name (see micChoice).
+  const [btMics, setBtMicsState] = useState<string[]>([]);
+  const btMicsRef = useRef<string[]>([]);
+  const [inputs, setInputs] = useState<AudioInput[]>([]);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  // What the take is really recording from, read back from Android.
+  const [actual, setActual] = useState<{ name: string; type: string } | null>(null);
+  const actualSigRef = useRef("");
+  // The mic asked for at take start; null for the phone's own.
+  const takeWantRef = useRef<AudioInput | null>(null);
+  // Stretches recorded on the phone mic although another was chosen.
+  const offMicRef = useRef<{ from: number; to?: number }[]>([]);
+  const offReadsRef = useRef(0);
+  const routeCheckedAtRef = useRef(0);
+  const offWarnedRef = useRef(false);
 
   const [isRecording, setIsRecording] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -644,10 +665,29 @@ export default function RecordScreen() {
   // Watch for the dongle being plugged in or pulled out. Cheap local query,
   // so polling beats wiring up a native device-change callback.
   useEffect(() => {
+    getBtMics().then((names) => {
+      btMicsRef.current = names;
+      setBtMicsState(names);
+      refreshMic();
+    });
     refreshMic();
     const t = setInterval(refreshMic, 2500);
     return () => clearInterval(t);
   }, []);
+
+  /** Remembers a Bluetooth device as the mic, or none with null. Other
+   *  connected Bluetooth devices are dropped from the list, so one pick is
+   *  one mic; ones not connected now keep their place. */
+  function chooseBt(name: string | null) {
+    const connected = new Set(listAudioInputs().filter((i) => isBluetooth(i.type)).map((i) => i.name));
+    const next = btMicsRef.current.filter((n) => !connected.has(n));
+    if (name) next.push(name);
+    btMicsRef.current = next;
+    setBtMicsState(next);
+    setBtMics(next);
+    logEvent(`mic choice: ${name ?? "phone mic"} (bluetooth list: ${next.join(", ") || "none"})`);
+    refreshMic();
+  }
 
   /**
    * Which microphone we'd record with. Asks the system directly rather than
@@ -663,8 +703,9 @@ export default function RecordScreen() {
     if (sig !== inputsSigRef.current) {
       inputsSigRef.current = sig;
       logEvent(`mic inputs: ${sig || "(none listed)"}`);
+      setInputs(all);
     }
-    const ext = externalInput();
+    const ext = externalInput(btMicsRef.current);
     extRef.current = ext;
     setMic(ext);
   }
@@ -703,7 +744,61 @@ export default function RecordScreen() {
       recorder.setInput(String(ext.id));
     } catch {
       // A device that refuses to be the preferred input is not worth failing
-      // the recording over — the system routing still applies.
+      // the recording over — the system routing still applies. expo-audio
+      // throws here for a classic Bluetooth headset; startCallMic below is
+      // what brings that one up.
+    }
+    if (isBluetooth(ext.type)) {
+      const ok = startCallMic(ext.id);
+      logEvent(`mic: bluetooth ${ext.name} call route ${ok ? "requested" : "refused"}`);
+    } else {
+      stopCallMic();
+    }
+  }
+
+  /**
+   * Reads back the mic the take is really on and notes stretches where the
+   * phone's own mic stood in for the chosen one: Android swaps silently when
+   * a Bluetooth mic drops out of range or a dongle fails. Two reads in a row
+   * (a few seconds) before calling it, since a route takes a moment to
+   * settle when a chunk starts. Called from sampleLevel, so it runs with the
+   * screen off too.
+   */
+  function checkRoute() {
+    const now = monotonicMs();
+    if (now - routeCheckedAtRef.current < 2000) return;
+    routeCheckedAtRef.current = now;
+    const r = recordingInput();
+    if (!r) return;
+    const sig = `${r.name}:${r.type}`;
+    if (sig !== actualSigRef.current) {
+      actualSigRef.current = sig;
+      logEvent(`mic routed: ${r.name} type=${r.type} id=${r.id}`);
+      setActual({ name: r.name, type: r.type });
+    }
+    const want = takeWantRef.current;
+    const off = !!want && r.type === "builtin";
+    const open = offMicRef.current.find((o) => o.to == null);
+    if (off) {
+      offReadsRef.current += 1;
+      if (offReadsRef.current >= 2 && !open) {
+        offMicRef.current.push({ from: activeMs() });
+        logEvent(`mic: on the phone mic, not ${want!.name}`);
+        if (!offWarnedRef.current) {
+          offWarnedRef.current = true;
+          setWarning(`${want!.name} is not being used: this part is recording on the phone's own mic.`);
+          notify(
+            "Recording on the phone mic",
+            `${want!.name} is not being used, so the recording continues on the phone's own mic.`
+          ).catch(() => {});
+        }
+      }
+    } else {
+      offReadsRef.current = 0;
+      if (open) {
+        open.to = activeMs();
+        logEvent(`mic: back on ${r.name}`);
+      }
     }
   }
 
@@ -829,6 +924,7 @@ export default function RecordScreen() {
     // A save can outlast its take: a new take started meanwhile owns all of
     // this now, and must not lose its service when the old save finishes.
     if (seq !== currentTake) return;
+    stopCallMic();
     deactivateKeepAwake();
     releaseWakelock();
     stopTakeService();
@@ -946,6 +1042,13 @@ export default function RecordScreen() {
     segLiveRef.current = false;
     takeInputRef.current = extRef.current?.name;
     const ext = extRef.current;
+    takeWantRef.current = ext;
+    offMicRef.current = [];
+    offReadsRef.current = 0;
+    offWarnedRef.current = false;
+    actualSigRef.current = "";
+    setActual(null);
+    setPickerOpen(false);
     logEvent(`mic at take start (${mode}): requested ${ext ? `${ext.name} id=${ext.id} type=${ext.type} channels=${ext.channels.join("/")}` : "none (system routing, phone mic)"}`);
   }
 
@@ -968,6 +1071,7 @@ export default function RecordScreen() {
       return;
     }
     if (!st.isRecording || typeof st.metering !== "number") return;
+    checkRoute();
     // A new recorder's first read is 0 by definition: take it and drop it.
     // Each segment is a new recorder; a single take is one for its length.
     // Reads keep coming back 0 for a few hundred ms after that while the
@@ -1030,11 +1134,12 @@ export default function RecordScreen() {
       const sm = samplesRef.current.get(i);
       const fl = fileLvRef.current.get(i);
       const cut = cutsRef.current.some((c) => c.from < to && (c.to ?? ms) > from);
+      const phoneMic = offMicRef.current.some((c) => c.from < to && (c.to ?? ms) > from);
       // What the file holds beats what the meter saw live: it is the audio
       // that will be kept. Its level is RMS, the same measure as the waveform
       // on the recording's page, so the two agree.
       if (fl && fl.n) {
-        out.push({ level: dbLevel(10 * Math.log10(fl.sum / fl.n || 1e-10)), cut, dead: fl.n >= 4 && fl.zero === fl.n });
+        out.push({ level: dbLevel(10 * Math.log10(fl.sum / fl.n || 1e-10)), cut, dead: fl.n >= 4 && fl.zero === fl.n, phoneMic });
         continue;
       }
       out.push({
@@ -1043,6 +1148,7 @@ export default function RecordScreen() {
         level: sm && sm.n ? dbLevel(20 * Math.log10(sm.sum / sm.n || 1e-8) - PEAK_OVER_RMS_DB) : null,
         cut,
         dead: !!sm && sm.n >= 4 && sm.zero === sm.n,
+        phoneMic,
       });
     }
     return out;
@@ -1357,7 +1463,10 @@ export default function RecordScreen() {
     // prepare is async: a stop or pause during it means this segment must
     // never start, rather than start and be cleaned up afterwards.
     if (abort?.()) throw new Error("segment cancelled");
+    // The phone-mic fallback must also let go of a Bluetooth call route, or
+    // it would still be routed to the headset that just failed.
     if (useExternal) preferExternalMic();
+    else stopCallMic();
     // Native backstop: if the JS roll timer is suspended (screen off / Doze)
     // the segment stops itself instead of recording forever. Set above
     // SEGMENT_MS so the normal JS roll always wins and this only fires on a
@@ -2132,6 +2241,47 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
     setStatus("Live link copied.");
   }
 
+  // What the 🎙 line says. Mid-take it is what Android really routed, when the
+  // build can tell; before a take, what would be used.
+  const want = takeWantRef.current;
+  const micOff = isRecording && !!want && actual?.type === "builtin";
+  const micLabel = isRecording && actual
+    ? micOff
+      ? `🎙 Phone mic · ${want!.name} not in use`
+      : `🎙 ${actual.type === "builtin" ? "Phone mic" : actual.name}`
+    : mic
+      ? `🎙 ${mic.name}${isBluetooth(mic.type) ? " · Bluetooth" : ""}${mic.channels.includes(2) ? " · stereo" : ""}`
+      : routed
+        ? `🎙 ${routed.name}${routed.ext ? "" : " (phone mic)"}`
+        : "🎙 Phone mic";
+  const wiredIn = inputs.filter((i) => ["usb", "usb-headset", "usb-accessory", "wired"].includes(i.type));
+  const btIn = inputs.filter((i, k, a) => isBluetooth(i.type) && a.findIndex((j) => j.name === i.name) === k);
+  const canBt = hasCallMic();
+  const micChoices: { key: string; name: string; note?: string; on: boolean; onPress?: () => void }[] = [
+    {
+      key: "phone",
+      name: "Phone mic",
+      note: wiredIn.length ? "Unplug the wired or USB mic to use this." : undefined,
+      on: !mic,
+      onPress: wiredIn.length ? undefined : () => chooseBt(null),
+    },
+    ...wiredIn.map((i) => ({
+      key: `w${i.id}`,
+      name: i.name,
+      note: "Plugged in: used automatically.",
+      on: mic?.id === i.id,
+    })),
+    ...btIn.map((i) => ({
+      key: `b${i.id}`,
+      name: i.name,
+      note: !canBt
+        ? "Needs the latest app install."
+        : `Bluetooth${i.type === "ble" ? " LE Audio" : ": call quality"}. Remembered for this device; earbuds switch to call mode while recording.${wiredIn.length ? " A plugged-in mic still comes first." : ""}`,
+      on: mic?.name === i.name,
+      onPress: canBt && !wiredIn.length ? () => chooseBt(i.name) : undefined,
+    })),
+  ];
+
   return (
     <ScrollView contentContainerStyle={styles.container}>
       <Text style={styles.title}>Record</Text>
@@ -2198,18 +2348,44 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
         </View>
       ) : null}
 
-      <Text
-        style={[
-          styles.micLine,
-          mic || routed?.ext ? styles.micLineOn : null,
-        ]}
+      <TouchableOpacity
+        disabled={isRecording}
+        onPress={() => {
+          refreshMic();
+          setPickerOpen((o) => !o);
+        }}
       >
-        {mic
-          ? `🎙 ${mic.name}${mic.channels.includes(2) ? " · stereo" : ""}`
-          : routed
-            ? `🎙 ${routed.name}${routed.ext ? "" : " (phone mic)"}`
-            : "🎙 Phone mic"}
-      </Text>
+        <Text
+          style={[
+            styles.micLine,
+            micOff ? styles.micLineOff : mic || routed?.ext || (actual && actual.type !== "builtin") ? styles.micLineOn : null,
+          ]}
+        >
+          {micLabel}
+          {isRecording ? "" : pickerOpen ? "  ▴" : "  ▾"}
+        </Text>
+      </TouchableOpacity>
+      {pickerOpen && !isRecording ? (
+        <View style={styles.micPicker}>
+          {micChoices.map((c) => (
+            <TouchableOpacity
+              key={c.key}
+              style={[styles.micOpt, c.on ? styles.micOptOn : null]}
+              disabled={!c.onPress}
+              onPress={() => {
+                c.onPress?.();
+                setPickerOpen(false);
+              }}
+            >
+              <Text style={[styles.micOptName, c.on ? styles.micOptNameOn : null, !c.onPress && !c.on ? styles.micOptDim : null]}>
+                {c.on ? "● " : "○ "}
+                {c.name}
+              </Text>
+              {c.note ? <Text style={styles.micOptNote}>{c.note}</Text> : null}
+            </TouchableOpacity>
+          ))}
+        </View>
+      ) : null}
 
       {isRecording && (
         <View style={styles.timerBox}>
@@ -2631,6 +2807,14 @@ const styles = StyleSheet.create({
   presetSaveTxt: { color: "#fff", fontSize: 13, fontWeight: "700" },
   micLine: { color: "#7c828a", fontSize: 12, marginTop: 8 },
   micLineOn: { color: "#6fd08c", fontWeight: "700" },
+  micLineOff: { color: "#f59e0b", fontWeight: "700" },
+  micPicker: { alignSelf: "stretch", marginTop: 8, backgroundColor: "#1b1e24", borderRadius: 10, overflow: "hidden" },
+  micOpt: { paddingVertical: 10, paddingHorizontal: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: "#2a2e36" },
+  micOptOn: { backgroundColor: "#1f2a24" },
+  micOptName: { color: "#d1d5db", fontSize: 14 },
+  micOptNameOn: { color: "#6fd08c", fontWeight: "700" },
+  micOptDim: { color: "#6b7280" },
+  micOptNote: { color: "#7c828a", fontSize: 12, marginTop: 2 },
   viewBtn: {
     backgroundColor: "#23262d",
     padding: 14,

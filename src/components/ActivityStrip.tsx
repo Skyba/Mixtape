@@ -8,15 +8,17 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
  *  cut    Android cut the microphone at some point in it (isClientSilenced).
  *  dead   every sample was digital zero: the recorder is writing pure silence,
  *         which a real room never produces.
+ *  phoneMic  recorded on the phone's own mic although another was chosen
+ *         (a Bluetooth mic out of range, a dongle that failed).
  */
-export type Bucket = { level: number | null; cut: boolean; dead: boolean };
+export type Bucket = { level: number | null; cut: boolean; dead: boolean; phoneMic?: boolean };
 export type NowLevel = { level: number | null; cut: boolean };
 
 const BAR_MAX = 8; // dp per bucket until the strip is full
 const BAR_MIN = 1; // narrowest bar that still draws; past it, buckets merge for display
 const HEIGHT = 36;
 
-const COLOR = { ok: "#10b981", quiet: "#4b5563", unknown: "#374151", cut: "#ef4444", dead: "#f59e0b" };
+const COLOR = { ok: "#10b981", quiet: "#4b5563", unknown: "#374151", cut: "#ef4444", dead: "#f59e0b", phone: "#3b82f6" };
 
 /** Several buckets shown as one bar, once even 1 dp bars would not fit. */
 function merge(bs: Bucket[]): Bucket {
@@ -25,6 +27,7 @@ function merge(bs: Bucket[]): Bucket {
     level: lv.length ? lv.reduce((a, b) => a + b, 0) / lv.length : null,
     cut: bs.some((b) => b.cut),
     dead: bs.some((b) => b.dead),
+    phoneMic: bs.some((b) => b.phoneMic),
   };
 }
 
@@ -32,7 +35,8 @@ function color(b: Bucket): string {
   if (b.cut) return COLOR.cut;
   if (b.dead) return COLOR.dead;
   if (b.level == null) return COLOR.unknown;
-  return b.level < 0.15 ? COLOR.quiet : COLOR.ok;
+  if (b.level < 0.15) return COLOR.quiet;
+  return b.phoneMic ? COLOR.phone : COLOR.ok;
 }
 
 const BUCKET_S = 30;
@@ -43,11 +47,12 @@ function explain(b: Bucket, fromS: number, toS: number): string {
   const when = `${clock(fromS)}–${clock(toS)}`;
   if (b.cut) return `${when} · Android cut the microphone here: this stretch recorded silence`;
   if (b.dead) return `${when} · the recorder wrote pure digital silence here`;
-  if (b.level == null) return `${when} · screen was off, so the level was not sampled (cuts still show red)`;
-  return `${when} · sound captured, level ${Math.round(b.level * 100)}%${b.level < 0.15 ? " (quiet)" : ""}`;
+  const phone = b.phoneMic ? " · on the phone mic, not the one chosen" : "";
+  if (b.level == null) return `${when} · screen was off, so the level was not sampled (cuts still show red)${phone}`;
+  return `${when} · sound captured, level ${Math.round(b.level * 100)}%${b.level < 0.15 ? " (quiet)" : ""}${phone}`;
 }
 
-const KEY = "Each bar is 30 s, newest on the right. Green: sound · dark: quiet · red: mic cut · amber: pure silence · grey: screen off. Tap a bar for details.";
+const KEY = "Each bar is 30 s, newest on the right. Green: sound · dark: quiet · red: mic cut · amber: pure silence · grey: screen off · blue: phone mic instead of the chosen one. Tap a bar for details.";
 
 /**
  * The take so far, as 30-second bars that always show the whole of it:

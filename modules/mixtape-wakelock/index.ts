@@ -58,6 +58,9 @@ declare class MixtapeWakelockModule extends NativeModule<MixtapeWakelockEvents> 
   consumeStopRequest(): boolean;
   probeMicLevels(durationMs: number): Promise<MicProbe>;
   measureAudio(uri: string, windowMs: number): Promise<AudioMeasure & { error?: string }>;
+  startCallMic(inputId: number): boolean;
+  stopCallMic(): void;
+  recordingInput(): { id: number; name: string; type: string } | null;
 }
 
 const mod = (() => {
@@ -103,10 +106,52 @@ const MIC_TYPES = ["usb", "usb-headset", "usb-accessory", "wired"];
  * speakers report themselves as external inputs and were being selected over
  * the built-in mic — a Bluetooth speaker is not a microphone worth recording a
  * conversation on, and SCO quality is far below the phone's own. Anything else
- * is a deliberate choice, so it is offered rather than taken automatically.
+ * is a deliberate choice, so it is offered rather than taken automatically:
+ * a Bluetooth mic is used only when its name is in `btChosen`, the devices
+ * picked on the Record screen. A wired or USB mic still wins over it.
  */
-export function externalInput(): AudioInput | null {
-  return listAudioInputs().find((i) => MIC_TYPES.includes(i.type)) ?? null;
+export function externalInput(btChosen: string[] = []): AudioInput | null {
+  const all = listAudioInputs();
+  return (
+    all.find((i) => MIC_TYPES.includes(i.type)) ??
+    all.find((i) => isBluetooth(i.type) && btChosen.includes(i.name)) ??
+    null
+  );
+}
+
+/** Bluetooth inputs: classic headset (call-quality SCO) and LE Audio. */
+export function isBluetooth(type: string): boolean {
+  return type === "bluetooth" || type === "ble";
+}
+
+/** True when the installed build can route to a Bluetooth mic. */
+export function hasCallMic(): boolean {
+  return typeof (mod as any)?.startCallMic === "function";
+}
+
+/** Asks Android to bring the headset's mic up. False when it would not. */
+export function startCallMic(inputId: number): boolean {
+  try {
+    return hasCallMic() ? !!mod!.startCallMic(inputId) : false;
+  } catch {
+    return false;
+  }
+}
+
+/** Puts the headset back in music mode; harmless when nothing was asked. */
+export function stopCallMic(): void {
+  try {
+    if (hasCallMic()) mod!.stopCallMic();
+  } catch {}
+}
+
+/** The input the take is really on, as Android routed it; null if unknown. */
+export function recordingInput(): { id: number; name: string; type: string } | null {
+  try {
+    return typeof (mod as any)?.recordingInput === "function" ? mod!.recordingInput() : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Everything the recorder could be pointed at, for manual selection. */

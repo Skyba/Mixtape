@@ -171,6 +171,67 @@ class MixtapeWakelockModule : Module() {
       }
     }
 
+    // A Bluetooth mic only carries sound once something asks for it as the
+    // call device: until then the earbuds stay in music mode and a recording
+    // gets the phone's own mic. setCommunicationDevice takes the OUTPUT side
+    // of the headset (it rejects an input), so the input picked in the app is
+    // matched to its output by type and address. Whether ordinary MIC
+    // recording then follows the headset is up to the phone's audio policy,
+    // so this only says the route was requested; what the take is really on
+    // is read back with recordingInput and shown.
+    Function("startCallMic") { inputId: Int ->
+      val context = appContext.reactContext
+      var ok = false
+      if (context != null) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val input = am.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { it.id == inputId }
+        if (input != null) {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val sinks = am.availableCommunicationDevices
+            val want = input.type
+            val sink = sinks.firstOrNull { it.type == want && it.address == input.address }
+              ?: sinks.firstOrNull { it.type == want && it.productName == input.productName }
+              ?: sinks.firstOrNull { it.type == want }
+            ok = try { sink != null && am.setCommunicationDevice(sink) } catch (e: Exception) { false }
+          } else if (input.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+            ok = try { am.startBluetoothSco(); am.isBluetoothScoOn = true; true } catch (e: Exception) { false }
+          }
+        }
+      }
+      ok
+    }
+
+    // Hands the headset back to music mode. Without it the earbuds stay in
+    // call quality after the take, for every app.
+    Function("stopCallMic") {
+      val context = appContext.reactContext
+      if (context != null) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        try {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) am.clearCommunicationDevice()
+          else { am.isBluetoothScoOn = false; am.stopBluetoothSco() }
+        } catch (e: Exception) {}
+      }
+      null
+    }
+
+    // The input this app's take is actually recording from, as Android
+    // routed it, or null when it cannot tell (no take, Android below 10, or
+    // the device is not reported). This is the truth the Record screen shows:
+    // a chosen mic that dropped out is replaced by the phone mic silently.
+    Function("recordingInput") {
+      val context = appContext.reactContext
+      var out: Map<String, Any>? = null
+      if (context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val dev = try { mineOnly(am.activeRecordingConfigurations).lastOrNull()?.audioDevice } catch (e: Exception) { null }
+        if (dev != null) {
+          out = mapOf("id" to dev.id, "name" to dev.productName.toString(), "type" to typeName(dev.type))
+        }
+      }
+      out
+    }
+
     // Android hands an ordinary app SILENCE, not an error, when something with
     // a higher-priority use case holds the mic — a VoIP call is the case that
     // matters here. The take then runs to completion and the file is a
@@ -582,6 +643,7 @@ class MixtapeWakelockModule : Module() {
     AudioDeviceInfo.TYPE_USB_ACCESSORY -> "usb-accessory"
     AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired"
     AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "bluetooth"
+    26 /* TYPE_BLE_HEADSET, API 31 */ -> "ble"
     AudioDeviceInfo.TYPE_TELEPHONY -> "telephony"
     else -> "other-$type"
   }
