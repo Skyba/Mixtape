@@ -2311,6 +2311,17 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
       onPress: canBt && !wiredIn.length ? () => chooseOnce(i.name) : undefined,
       always: canBt ? { on: btMics.includes(i.name), toggle: () => toggleAlways(i.name) } : undefined,
     })),
+    // Ticked devices that are not connected now, so a tick can always be
+    // taken off from here, not only while the device happens to be around.
+    ...btMics
+      .filter((n) => !btIn.some((i) => i.name === n))
+      .map((n) => ({
+        key: `a${n}`,
+        name: n,
+        note: "Not connected now.",
+        on: false,
+        always: { on: true, toggle: () => toggleAlways(n) },
+      })),
   ];
 
   return (
@@ -2399,20 +2410,20 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
       {pickerOpen && !isRecording ? (
         <View style={styles.micPicker}>
           {micChoices.map((c) => (
-            <TouchableOpacity
-              key={c.key}
-              style={[styles.micOpt, c.on ? styles.micOptOn : null]}
-              disabled={!c.onPress}
-              onPress={() => {
-                c.onPress?.();
-                setPickerOpen(false);
-              }}
-            >
-              <Text style={[styles.micOptName, c.on ? styles.micOptNameOn : null, !c.onPress && !c.on ? styles.micOptDim : null]}>
-                {c.on ? "● " : "○ "}
-                {c.name}
-              </Text>
-              {c.note ? <Text style={styles.micOptNote}>{c.note}</Text> : null}
+            <View key={c.key} style={[styles.micOpt, c.on ? styles.micOptOn : null]}>
+              <TouchableOpacity
+                disabled={!c.onPress}
+                onPress={() => {
+                  c.onPress?.();
+                  setPickerOpen(false);
+                }}
+              >
+                <Text style={[styles.micOptName, c.on ? styles.micOptNameOn : null, !c.onPress && !c.on ? styles.micOptDim : null]}>
+                  {c.on ? "● " : "○ "}
+                  {c.name}
+                </Text>
+                {c.note ? <Text style={styles.micOptNote}>{c.note}</Text> : null}
+              </TouchableOpacity>
               {c.always ? (
                 <TouchableOpacity style={styles.micAlways} onPress={c.always.toggle} hitSlop={8}>
                   <Text style={[styles.micAlwaysTxt, c.always.on ? styles.micOptNameOn : null]}>
@@ -2420,7 +2431,7 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
                   </Text>
                 </TouchableOpacity>
               ) : null}
-            </TouchableOpacity>
+            </View>
           ))}
         </View>
       ) : null}
@@ -2853,8 +2864,8 @@ const styles = StyleSheet.create({
   micOptNameOn: { color: "#6fd08c", fontWeight: "700" },
   micOptDim: { color: "#6b7280" },
   micOptNote: { color: "#7c828a", fontSize: 12, marginTop: 2 },
-  micAlways: { marginTop: 6, alignSelf: "flex-start" },
-  micAlwaysTxt: { color: "#9aa0a6", fontSize: 13 },
+  micAlways: { marginTop: 4, paddingVertical: 6, alignSelf: "stretch" },
+  micAlwaysTxt: { color: "#9aa0a6", fontSize: 14 },
   viewBtn: {
     backgroundColor: "#23262d",
     padding: 14,
