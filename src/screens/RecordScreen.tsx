@@ -303,9 +303,14 @@ export default function RecordScreen() {
   const [routed, setRouted] = useState<{ name: string; ext: boolean } | null>(
     null
   );
-  // Bluetooth devices picked as the mic, by name (see micChoice).
+  // Bluetooth devices ticked "always use when connected" (see micChoice).
   const [btMics, setBtMicsState] = useState<string[]>([]);
   const btMicsRef = useRef<string[]>([]);
+  // A pick for the next recording only, never stored: "phone" to stay on the
+  // phone mic despite an always-device, or a Bluetooth device's name.
+  // Cleared when the take ends.
+  const [, setMicOnceState] = useState<string | null>(null);
+  const micOnceRef = useRef<string | null>(null);
   const [inputs, setInputs] = useState<AudioInput[]>([]);
   const [pickerOpen, setPickerOpen] = useState(false);
   // What the take is really recording from, read back from Android.
@@ -675,18 +680,31 @@ export default function RecordScreen() {
     return () => clearInterval(t);
   }, []);
 
-  /** Remembers a Bluetooth device as the mic, or none with null. Other
-   *  connected Bluetooth devices are dropped from the list, so one pick is
-   *  one mic; ones not connected now keep their place. */
-  function chooseBt(name: string | null) {
-    const connected = new Set(listAudioInputs().filter((i) => isBluetooth(i.type)).map((i) => i.name));
-    const next = btMicsRef.current.filter((n) => !connected.has(n));
-    if (name) next.push(name);
+  /** The mic for the next recording only: a Bluetooth device's name, or
+   *  "phone". Not stored, and cleared when the take ends. */
+  function chooseOnce(pick: string | null) {
+    micOnceRef.current = pick;
+    setMicOnceState(pick);
+    logEvent(`mic choice for next take: ${pick ?? "default"}`);
+    refreshMic();
+  }
+
+  /** Ticks or unticks "always use when connected" for one device. */
+  function toggleAlways(name: string) {
+    const on = btMicsRef.current.includes(name);
+    const next = on ? btMicsRef.current.filter((n) => n !== name) : [...btMicsRef.current, name];
     btMicsRef.current = next;
     setBtMicsState(next);
     setBtMics(next);
-    logEvent(`mic choice: ${name ?? "phone mic"} (bluetooth list: ${next.join(", ") || "none"})`);
+    logEvent(`mic always: ${name} ${on ? "off" : "on"}`);
     refreshMic();
+  }
+
+  /** Bluetooth names the next take may use, most specific first. */
+  function btAllowed(): string[] {
+    const once = micOnceRef.current;
+    if (once === "phone") return [];
+    return once ? [once] : btMicsRef.current;
   }
 
   /**
@@ -705,7 +723,7 @@ export default function RecordScreen() {
       logEvent(`mic inputs: ${sig || "(none listed)"}`);
       setInputs(all);
     }
-    const ext = externalInput(btMicsRef.current);
+    const ext = externalInput(btAllowed());
     extRef.current = ext;
     setMic(ext);
   }
@@ -925,6 +943,11 @@ export default function RecordScreen() {
     // this now, and must not lose its service when the old save finishes.
     if (seq !== currentTake) return;
     stopCallMic();
+    if (micOnceRef.current) {
+      micOnceRef.current = null;
+      setMicOnceState(null);
+      refreshMic();
+    }
     deactivateKeepAwake();
     releaseWakelock();
     stopTakeService();
@@ -2257,13 +2280,20 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
   const wiredIn = inputs.filter((i) => ["usb", "usb-headset", "usb-accessory", "wired"].includes(i.type));
   const btIn = inputs.filter((i, k, a) => isBluetooth(i.type) && a.findIndex((j) => j.name === i.name) === k);
   const canBt = hasCallMic();
-  const micChoices: { key: string; name: string; note?: string; on: boolean; onPress?: () => void }[] = [
+  const micChoices: {
+    key: string;
+    name: string;
+    note?: string;
+    on: boolean;
+    onPress?: () => void;
+    always?: { on: boolean; toggle: () => void };
+  }[] = [
     {
       key: "phone",
       name: "Phone mic",
       note: wiredIn.length ? "Unplug the wired or USB mic to use this." : undefined,
       on: !mic,
-      onPress: wiredIn.length ? undefined : () => chooseBt(null),
+      onPress: wiredIn.length ? undefined : () => chooseOnce(btMics.length ? "phone" : null),
     },
     ...wiredIn.map((i) => ({
       key: `w${i.id}`,
@@ -2276,9 +2306,10 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
       name: i.name,
       note: !canBt
         ? "Needs the latest app install."
-        : `Bluetooth${i.type === "ble" ? " LE Audio" : ": call quality"}. Remembered for this device; earbuds switch to call mode while recording.${wiredIn.length ? " A plugged-in mic still comes first." : ""}`,
+        : `Bluetooth${i.type === "ble" ? " LE Audio" : ": call quality"}, for the next recording only. Earbuds switch to call mode while recording.${wiredIn.length ? " A plugged-in mic still comes first." : ""}`,
       on: mic?.name === i.name,
-      onPress: canBt && !wiredIn.length ? () => chooseBt(i.name) : undefined,
+      onPress: canBt && !wiredIn.length ? () => chooseOnce(i.name) : undefined,
+      always: canBt ? { on: btMics.includes(i.name), toggle: () => toggleAlways(i.name) } : undefined,
     })),
   ];
 
@@ -2382,6 +2413,13 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
                 {c.name}
               </Text>
               {c.note ? <Text style={styles.micOptNote}>{c.note}</Text> : null}
+              {c.always ? (
+                <TouchableOpacity style={styles.micAlways} onPress={c.always.toggle} hitSlop={8}>
+                  <Text style={[styles.micAlwaysTxt, c.always.on ? styles.micOptNameOn : null]}>
+                    {c.always.on ? "☑" : "☐"} Always use when connected
+                  </Text>
+                </TouchableOpacity>
+              ) : null}
             </TouchableOpacity>
           ))}
         </View>
@@ -2815,6 +2853,8 @@ const styles = StyleSheet.create({
   micOptNameOn: { color: "#6fd08c", fontWeight: "700" },
   micOptDim: { color: "#6b7280" },
   micOptNote: { color: "#7c828a", fontSize: 12, marginTop: 2 },
+  micAlways: { marginTop: 6, alignSelf: "flex-start" },
+  micAlwaysTxt: { color: "#9aa0a6", fontSize: 13 },
   viewBtn: {
     backgroundColor: "#23262d",
     padding: 14,

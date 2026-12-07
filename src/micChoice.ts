@@ -1,11 +1,12 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
-const KEY = "bluetoothMics";
+// A new key: the first version remembered every pick, and those picks are
+// deliberately left behind rather than carried over as "always".
+const KEY = "bluetoothMicsAlways";
 
 /**
- * Bluetooth devices picked as the mic, by name. Remembered per device, so a
- * lapel mic picked once is used whenever it is connected, while earbuds that
- * were never picked stay out of it.
+ * Bluetooth devices ticked "Always use when connected", by name. Off unless
+ * ticked: an ordinary pick on the Record screen lasts one recording.
  */
 export async function getBtMics(): Promise<string[]> {
   try {
