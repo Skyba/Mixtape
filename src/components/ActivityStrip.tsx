@@ -12,7 +12,8 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
  *         (a Bluetooth mic out of range, a dongle that failed).
  */
 export type Bucket = { level: number | null; cut: boolean; dead: boolean; phoneMic?: boolean };
-export type NowLevel = { level: number | null; cut: boolean };
+/** recent: the last reads, oldest first, on the same clock as `at` (now). */
+export type NowLevel = { level: number | null; cut: boolean; recent?: { level: number; at: number }[]; at?: number };
 
 const BAR_MAX = 8; // dp per bucket until the strip is full
 const BAR_MIN = 1; // narrowest bar that still draws; past it, buckets merge for display
@@ -58,16 +59,15 @@ const KEY = "Each bar is 30 s, newest on the right. Green: sound · dark: quiet 
  * The take so far, as 30-second bars that always show the whole of it:
  * bars narrow as it grows rather than scrolling the start away, since "was
  * the first hour fine?" is the question two hours in. They grow from the
- * right, so the newest sits beside the level-now bar. A cut stretch is red at
+ * right, so the newest sits beside the live wave. A cut stretch is red at
  * full height whatever its level; a stretch with no samples is a low grey
  * bar, honest that it is unknown rather than quiet. No standing legend: a tap
  * on a bar says what it is, a tap elsewhere says what the colours mean. The
- * level now is polled by this component alone, so the screen does not
- * re-render four times a second.
+ * live wave polls on its own, so neither the screen nor this strip
+ * re-renders at its pace.
  */
 export default function ActivityStrip({ buckets, readNow }: { buckets: Bucket[]; readNow: () => NowLevel }) {
   const [width, setWidth] = useState(0);
-  const [now, setNow] = useState<NowLevel>({ level: null, cut: false });
   const [info, setInfo] = useState<string | null>(null);
   useEffect(() => {
     if (!info) return;
@@ -75,18 +75,11 @@ export default function ActivityStrip({ buckets, readNow }: { buckets: Bucket[];
     return () => clearTimeout(t);
   }, [info]);
 
-  useEffect(() => {
-    const t = setInterval(() => setNow(readNow()), 250);
-    return () => clearInterval(t);
-  }, [readNow]);
-
   const per = width ? Math.ceil(buckets.length / Math.floor(width / BAR_MIN)) : 1;
   const shown: Bucket[] = [];
   for (let i = 0; i < buckets.length; i += per) shown.push(per === 1 ? buckets[i] : merge(buckets.slice(i, i + per)));
   const barW = shown.length ? Math.max(BAR_MIN, Math.min(BAR_MAX, width / shown.length)) : BAR_MAX;
   const gap = barW >= 4 ? 1 : 0;
-
-  const nowH = now.cut ? 1 : now.level ?? 0;
 
   // Bars are anchored right, so the empty part of the strip is on the left.
   const onStrip = (x: number) => {
@@ -111,12 +104,7 @@ export default function ActivityStrip({ buckets, readNow }: { buckets: Bucket[];
             );
           })}
         </Pressable>
-        <Pressable
-          style={styles.nowBox}
-          onPress={() => setInfo(now.cut ? "Now: Android has cut the microphone" : now.level == null ? "Now: no level (paused, between segments, or screen just turned on)" : `Now: level ${Math.round(now.level * 100)}%`)}
-        >
-          <View style={{ height: Math.max(2, nowH * HEIGHT), width: 10, borderRadius: 2, backgroundColor: now.cut ? COLOR.cut : now.level == null ? COLOR.unknown : nowH < 0.15 ? COLOR.quiet : COLOR.ok }} />
-        </Pressable>
+        <LiveWave readNow={readNow} onInfo={setInfo} />
       </View>
       {info ? <Text style={styles.info}>{info}</Text> : null}
     </View>
@@ -126,7 +114,66 @@ export default function ActivityStrip({ buckets, readNow }: { buckets: Bucket[];
 const styles = StyleSheet.create({
   wrap: { alignSelf: "stretch", marginTop: 14 },
   row: { flexDirection: "row", alignItems: "flex-end" },
-  strip: { flex: 1, height: HEIGHT, flexDirection: "row", alignItems: "flex-end", justifyContent: "flex-end", overflow: "hidden" },
-  nowBox: { width: 18, height: HEIGHT, alignItems: "center", justifyContent: "flex-end", marginLeft: 6 },
+  strip: { flex: 3, height: HEIGHT, flexDirection: "row", alignItems: "flex-end", justifyContent: "flex-end", overflow: "hidden" },
+  wave: { flex: 1, maxWidth: 120, height: HEIGHT, flexDirection: "row", alignItems: "center", marginLeft: 8, overflow: "hidden" },
   info: { color: "#9aa0a6", fontSize: 12, marginTop: 6, textAlign: "center", lineHeight: 17 },
 });
+
+const WAVE_MS = 5000;
+const SLOT_MS = 100;
+const SLOTS = WAVE_MS / SLOT_MS;
+
+/**
+ * The last five seconds as a scrolling wave, newest on the right, mirrored
+ * round the middle like a recorder app's. Redrawn about 12 times a second,
+ * which is why it is its own component: only this small box re-renders, not
+ * the whole strip. Draws from reads the screen already makes, so it costs no
+ * extra recording work; with the screen off nothing draws at all.
+ */
+function LiveWave({ readNow, onInfo }: { readNow: () => NowLevel; onInfo: (s: string) => void }) {
+  const [now, setNow] = useState<NowLevel>({ level: null, cut: false });
+  const [w, setW] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => setNow(readNow()), 80);
+    return () => clearInterval(t);
+  }, [readNow]);
+
+  const slots: (number | null)[] = new Array(SLOTS).fill(null);
+  const at = now.at ?? 0;
+  for (const r of now.recent ?? []) {
+    const i = SLOTS - 1 - Math.floor((at - r.at) / SLOT_MS);
+    if (i < 0 || i >= SLOTS) continue;
+    slots[i] = Math.max(slots[i] ?? 0, r.level);
+  }
+  const barW = w ? w / SLOTS : 2;
+  const gap = barW >= 3 ? 1 : 0;
+
+  return (
+    <Pressable
+      style={styles.wave}
+      onLayout={(e) => setW(e.nativeEvent.layout.width)}
+      onPress={() =>
+        onInfo(
+          now.cut
+            ? "Now: Android has cut the microphone"
+            : now.level == null
+              ? "Now: no level (paused, between segments, or screen just turned on)"
+              : `Now: level ${Math.round(now.level * 100)}% · the last 5 s, newest on the right`
+        )
+      }
+    >
+      {slots.map((l, i) => (
+        <View
+          key={i}
+          style={{
+            width: Math.max(1, barW - gap),
+            marginRight: gap,
+            height: l == null ? 2 : Math.max(2, l * HEIGHT),
+            borderRadius: 1,
+            backgroundColor: now.cut ? COLOR.cut : l == null ? COLOR.unknown : l < 0.15 ? COLOR.quiet : COLOR.ok,
+          }}
+        />
+      ))}
+    </Pressable>
+  );
+}

@@ -151,7 +151,7 @@ const dbLevel = (db: number) => Math.max(0, Math.min(1, (db + 60) / 60));
 // this a bar would visibly drop when its chunk is measured. Provisional: the
 // Settings probe records both on the same audio, to calibrate it.
 const PEAK_OVER_RMS_DB = 12;
-const METER_MS = 250;
+const METER_MS = 80; // ~12 reads a second: the live wave scrolls at this pace
 // Single-file mode has no boundary to notice a dead recorder at, so the file
 // itself is the evidence: a take once wrote 7 minutes of a 2-hour session and
 // reported the full duration, and nothing saw it. Checked on the native tick,
@@ -483,6 +483,8 @@ export default function RecordScreen() {
   const cutsRef = useRef<{ from: number; to: number | null }[]>([]);
   const cutNowRef = useRef(false);
   const nowRef = useRef<{ level: number; at: number }>({ level: 0, at: 0 });
+  // The last few seconds of reads, for the live wave beside the strip.
+  const recentRef = useRef<{ level: number; at: number }[]>([]);
   const primedForRef = useRef(-1);
   // Levels measured from each chunk's saved file, per 30 s bucket (mean
   // squares of whole seconds), and where each chunk began in take time.
@@ -1053,6 +1055,7 @@ export default function RecordScreen() {
     cutsRef.current = [];
     cutNowRef.current = false;
     nowRef.current = { level: 0, at: 0 };
+    recentRef.current = [];
     primedForRef.current = -1;
     fileLvRef.current = new Map();
     segStartRef.current = new Map();
@@ -1117,6 +1120,9 @@ export default function RecordScreen() {
     if (amp === 0) cur.zero += 1;
     samplesRef.current.set(b, cur);
     nowRef.current = { level: dbLevel(db - PEAK_OVER_RMS_DB), at: monotonicMs() };
+    const r = recentRef.current;
+    r.push(nowRef.current);
+    if (r.length > 90) r.splice(0, r.length - 90);
   }
 
   /**
@@ -1180,7 +1186,7 @@ export default function RecordScreen() {
   // Stable, so the strip's own 250 ms poll is not restarted every render.
   const readNow = useCallback((): NowLevel => {
     const fresh = monotonicMs() - nowRef.current.at < 1500;
-    return { level: fresh ? nowRef.current.level : null, cut: cutNowRef.current };
+    return { level: fresh ? nowRef.current.level : null, cut: cutNowRef.current, recent: recentRef.current, at: monotonicMs() };
   }, []);
 
   function startTick() {
