@@ -1,6 +1,6 @@
 import { markPending, clearPending } from "../pendingTake";
 import { useCallback, useEffect, useRef, useState } from "react";
-import ActivityStrip, { Bucket, NowLevel } from "../components/ActivityStrip";
+import ActivityStrip, { Bucket, LiveWave, NowLevel } from "../components/ActivityStrip";
 import {
   Alert,
   ScrollView,
@@ -484,7 +484,7 @@ export default function RecordScreen() {
   const cutNowRef = useRef(false);
   const nowRef = useRef<{ level: number; at: number }>({ level: 0, at: 0 });
   // The last few seconds of reads, for the live wave beside the strip.
-  const recentRef = useRef<{ level: number; at: number }[]>([]);
+  const recentRef = useRef<{ level: number; db: number; at: number }[]>([]);
   const primedForRef = useRef(-1);
   // Levels measured from each chunk's saved file, per 30 s bucket (mean
   // squares of whole seconds), and where each chunk began in take time.
@@ -1121,7 +1121,7 @@ export default function RecordScreen() {
     samplesRef.current.set(b, cur);
     nowRef.current = { level: dbLevel(db - PEAK_OVER_RMS_DB), at: monotonicMs() };
     const r = recentRef.current;
-    r.push(nowRef.current);
+    r.push({ ...nowRef.current, db });
     if (r.length > 90) r.splice(0, r.length - 90);
   }
 
@@ -2444,17 +2444,24 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
 
       {isRecording && (
         <View style={styles.timerBox}>
-          <Text style={[styles.elapsed, paused && styles.elapsedPaused]}>
-            {fmt(elapsed)}
-          </Text>
-          <Text style={styles.remaining}>
-            {liveOn.current
-              ? "🔴 live transcribing"
-              : paused
-              ? "paused"
-              : `auto-stops in ${fmt(Math.max(0, durationH * 3600 - elapsed))}`}
-          </Text>
-          <ActivityStrip buckets={buildBuckets()} readNow={readNow} />
+          <View style={styles.timerRow}>
+            <View style={styles.timerLeft}>
+              <Text style={[styles.elapsed, paused && styles.elapsedPaused]}>
+                {fmt(elapsed)}
+              </Text>
+              <Text style={styles.remaining}>
+                {liveOn.current
+                  ? "🔴 live transcribing"
+                  : paused
+                  ? "paused"
+                  : `auto-stops in ${fmt(Math.max(0, durationH * 3600 - elapsed))}`}
+              </Text>
+            </View>
+            <View style={styles.timerWave}>
+              <LiveWave readNow={readNow} />
+            </View>
+          </View>
+          <ActivityStrip buckets={buildBuckets()} />
           <Text style={styles.metaLine}>adjust anything below — live</Text>
           {warning ? <Text style={styles.warning}>{warning}</Text> : null}
         </View>
@@ -2784,7 +2791,10 @@ const styles = StyleSheet.create({
     padding: 12,
   },
   timerBox: { alignItems: "center", marginVertical: 18 },
-  elapsed: { color: "#fff", fontSize: 44, fontWeight: "200" },
+  timerRow: { flexDirection: "row", alignItems: "center", alignSelf: "stretch" },
+  timerLeft: { flex: 3, alignItems: "flex-start" },
+  timerWave: { flex: 2, marginLeft: 12 },
+  elapsed: { color: "#fff", fontSize: 40, fontWeight: "200", fontVariant: ["tabular-nums"] },
   elapsedPaused: { color: "#fbbf24" },
   remaining: { color: "#9aa0a6", fontSize: 14, marginTop: 6 },
   metaLine: { color: "#6b7280", fontSize: 13, marginTop: 8 },

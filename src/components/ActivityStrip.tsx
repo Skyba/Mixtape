@@ -13,11 +13,12 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
  */
 export type Bucket = { level: number | null; cut: boolean; dead: boolean; phoneMic?: boolean };
 /** recent: the last reads, oldest first, on the same clock as `at` (now). */
-export type NowLevel = { level: number | null; cut: boolean; recent?: { level: number; at: number }[]; at?: number };
+export type NowLevel = { level: number | null; cut: boolean; recent?: { level: number; db: number; at: number }[]; at?: number };
 
 const BAR_MAX = 8; // dp per bucket until the strip is full
 const BAR_MIN = 1; // narrowest bar that still draws; past it, buckets merge for display
 const HEIGHT = 36;
+const WAVE_H = 56;
 
 const COLOR = { ok: "#10b981", quiet: "#4b5563", unknown: "#374151", cut: "#ef4444", dead: "#f59e0b", phone: "#3b82f6" };
 
@@ -66,7 +67,7 @@ const KEY = "Each bar is 30 s, newest on the right. Green: sound · dark: quiet 
  * live wave polls on its own, so neither the screen nor this strip
  * re-renders at its pace.
  */
-export default function ActivityStrip({ buckets, readNow }: { buckets: Bucket[]; readNow: () => NowLevel }) {
+export default function ActivityStrip({ buckets }: { buckets: Bucket[] }) {
   const [width, setWidth] = useState(0);
   const [info, setInfo] = useState<string | null>(null);
   useEffect(() => {
@@ -104,7 +105,6 @@ export default function ActivityStrip({ buckets, readNow }: { buckets: Bucket[];
             );
           })}
         </Pressable>
-        <LiveWave readNow={readNow} onInfo={setInfo} />
       </View>
       {info ? <Text style={styles.info}>{info}</Text> : null}
     </View>
@@ -114,8 +114,9 @@ export default function ActivityStrip({ buckets, readNow }: { buckets: Bucket[];
 const styles = StyleSheet.create({
   wrap: { alignSelf: "stretch", marginTop: 14 },
   row: { flexDirection: "row", alignItems: "flex-end" },
-  strip: { flex: 3, height: HEIGHT, flexDirection: "row", alignItems: "flex-end", justifyContent: "flex-end", overflow: "hidden" },
-  wave: { flex: 1, maxWidth: 120, height: HEIGHT, flexDirection: "row", alignItems: "center", marginLeft: 8, overflow: "hidden" },
+  strip: { flex: 1, height: HEIGHT, flexDirection: "row", alignItems: "flex-end", justifyContent: "flex-end", overflow: "hidden" },
+  wave: { height: WAVE_H, flexDirection: "row", alignItems: "center", overflow: "hidden" },
+  waveInfo: { color: "#9aa0a6", fontSize: 11, marginTop: 4, lineHeight: 15 },
   info: { color: "#9aa0a6", fontSize: 12, marginTop: 6, textAlign: "center", lineHeight: 17 },
 });
 
@@ -123,57 +124,74 @@ const WAVE_MS = 5000;
 const SLOT_MS = 100;
 const SLOTS = WAVE_MS / SLOT_MS;
 
+/** Peak loudness zones, in dBFS. This phone's speech peaks at about -17 to
+ *  -3 dBFS close up (Settings probe), and the recorder distorts at 0. */
+const ZONE = {
+  silence: { below: -45, color: "#4b5563" },
+  quiet: { below: -30, color: "#6ee7b7" },
+  good: { below: -3, color: "#10b981" },
+  loud: { color: "#fb923c" },
+};
+function zoneColor(db: number): string {
+  if (db < ZONE.silence.below) return ZONE.silence.color;
+  if (db < ZONE.quiet.below) return ZONE.quiet.color;
+  if (db < ZONE.good.below) return ZONE.good.color;
+  return ZONE.loud.color;
+}
+
+const WAVE_KEY =
+  "Live, the last 5 s, newest on the right. Grey: silence · light green: quiet or far away · green: a good voice level · orange: very loud, may distort · red: Android has cut the mic.";
+
 /**
  * The last five seconds as a scrolling wave, newest on the right, mirrored
- * round the middle like a recorder app's. Redrawn about 12 times a second,
- * which is why it is its own component: only this small box re-renders, not
- * the whole strip. Draws from reads the screen already makes, so it costs no
- * extra recording work; with the screen off nothing draws at all.
+ * round the middle like a recorder app's, older bars fading out. Colour is
+ * the loudness zone of each 100 ms, from the raw peak, so it answers "is it
+ * hearing me, and at a usable level?". Redrawn about 12 times a second,
+ * which is why it is its own component: only this box re-renders. Draws
+ * from reads the screen already makes; with the screen off nothing draws.
  */
-function LiveWave({ readNow, onInfo }: { readNow: () => NowLevel; onInfo: (s: string) => void }) {
+export function LiveWave({ readNow }: { readNow: () => NowLevel }) {
   const [now, setNow] = useState<NowLevel>({ level: null, cut: false });
   const [w, setW] = useState(0);
+  const [info, setInfo] = useState<string | null>(null);
   useEffect(() => {
     const t = setInterval(() => setNow(readNow()), 80);
     return () => clearInterval(t);
   }, [readNow]);
+  useEffect(() => {
+    if (!info) return;
+    const t = setTimeout(() => setInfo(null), 6000);
+    return () => clearTimeout(t);
+  }, [info]);
 
   const slots: (number | null)[] = new Array(SLOTS).fill(null);
   const at = now.at ?? 0;
   for (const r of now.recent ?? []) {
     const i = SLOTS - 1 - Math.floor((at - r.at) / SLOT_MS);
     if (i < 0 || i >= SLOTS) continue;
-    slots[i] = Math.max(slots[i] ?? 0, r.level);
+    slots[i] = Math.max(slots[i] ?? -160, r.db);
   }
   const barW = w ? w / SLOTS : 2;
   const gap = barW >= 3 ? 1 : 0;
 
   return (
-    <Pressable
-      style={styles.wave}
-      onLayout={(e) => setW(e.nativeEvent.layout.width)}
-      onPress={() =>
-        onInfo(
-          now.cut
-            ? "Now: Android has cut the microphone"
-            : now.level == null
-              ? "Now: no level (paused, between segments, or screen just turned on)"
-              : `Now: level ${Math.round(now.level * 100)}% · the last 5 s, newest on the right`
-        )
-      }
-    >
-      {slots.map((l, i) => (
-        <View
-          key={i}
-          style={{
-            width: Math.max(1, barW - gap),
-            marginRight: gap,
-            height: l == null ? 2 : Math.max(2, l * HEIGHT),
-            borderRadius: 1,
-            backgroundColor: now.cut ? COLOR.cut : l == null ? COLOR.unknown : l < 0.15 ? COLOR.quiet : COLOR.ok,
-          }}
-        />
-      ))}
-    </Pressable>
+    <View>
+      <Pressable style={styles.wave} onLayout={(e) => setW(e.nativeEvent.layout.width)} onPress={() => setInfo(WAVE_KEY)}>
+        {slots.map((db, i) => (
+          <View
+            key={i}
+            style={{
+              width: Math.max(1, barW - gap),
+              marginRight: gap,
+              height: db == null ? 2 : Math.max(2, Math.min(1, (db + 60) / 60) * WAVE_H),
+              borderRadius: barW / 2,
+              opacity: 0.3 + 0.7 * (i / (SLOTS - 1)),
+              backgroundColor: now.cut ? COLOR.cut : db == null ? COLOR.unknown : zoneColor(db),
+            }}
+          />
+        ))}
+      </Pressable>
+      {info ? <Text style={styles.waveInfo}>{info}</Text> : null}
+    </View>
   );
 }
