@@ -106,7 +106,33 @@ export default function ActivityStrip({ buckets }: { buckets: Bucket[] }) {
           })}
         </Pressable>
       </View>
+      {width && shown.length ? <Axis width={width} span={shown.length * barW} totalS={buckets.length * BUCKET_S} /> : null}
       {info ? <Text style={styles.info}>{info}</Text> : null}
+    </View>
+  );
+}
+
+const axisClock = (s: number) =>
+  s < 3600 ? `${Math.round(s / 60)}m` : `${Math.floor(s / 3600)}h${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}`;
+
+/**
+ * Minimal time labels under the strip: where the take began, the middle
+ * once there is room, and now. The bars sit at the right, so the labels
+ * follow them rather than the strip's full width.
+ */
+function Axis({ width, span, totalS }: { width: number; span: number; totalS: number }) {
+  const left = width - span;
+  const LW = 36;
+  const marks: { x: number; t: string; align: "left" | "center" | "right" }[] = [{ x: width - LW, t: "now", align: "right" }];
+  if (span > 2 * LW + 4) marks.push({ x: left, t: "0", align: "left" });
+  if (span > 140 && totalS >= 120) marks.push({ x: left + span / 2 - LW / 2, t: axisClock(totalS / 2), align: "center" });
+  return (
+    <View style={styles.axis}>
+      {marks.map((m) => (
+        <Text key={m.t + m.align} style={[styles.axisTxt, { left: Math.max(0, Math.min(width - LW, m.x)), width: LW, textAlign: m.align }]}>
+          {m.t}
+        </Text>
+      ))}
     </View>
   );
 }
@@ -117,6 +143,8 @@ const styles = StyleSheet.create({
   strip: { flex: 1, height: HEIGHT, flexDirection: "row", alignItems: "flex-end", justifyContent: "flex-end", overflow: "hidden" },
   wave: { height: WAVE_H, flexDirection: "row", alignItems: "center", overflow: "hidden" },
   waveInfo: { color: "#9aa0a6", fontSize: 11, marginTop: 4, lineHeight: 15 },
+  axis: { height: 13, marginTop: 2, marginRight: 0 },
+  axisTxt: { position: "absolute", top: 0, color: "#6b7280", fontSize: 10 },
   info: { color: "#9aa0a6", fontSize: 12, marginTop: 6, textAlign: "center", lineHeight: 17 },
 });
 
@@ -137,6 +165,14 @@ function zoneColor(db: number): string {
   if (db < ZONE.quiet.below) return ZONE.quiet.color;
   if (db < ZONE.good.below) return ZONE.good.color;
   return ZONE.loud.color;
+}
+
+/** Bar height for a peak in dBFS. Curved, so room noise (about -45) stays a
+ *  sliver and speech (-25 to -5) fills the box: a straight dB scale drew
+ *  near-silence already a quarter high. */
+function waveH(db: number): number {
+  const x = Math.max(0, Math.min(1, (db + 50) / 50));
+  return Math.pow(x, 1.8) * WAVE_H;
 }
 
 const WAVE_KEY =
@@ -183,7 +219,7 @@ export function LiveWave({ readNow }: { readNow: () => NowLevel }) {
             style={{
               width: Math.max(1, barW - gap),
               marginRight: gap,
-              height: db == null ? 2 : Math.max(2, Math.min(1, (db + 60) / 60) * WAVE_H),
+              height: db == null ? 2 : Math.max(2, waveH(db)),
               borderRadius: barW / 2,
               opacity: 0.3 + 0.7 * (i / (SLOTS - 1)),
               backgroundColor: now.cut ? COLOR.cut : db == null ? COLOR.unknown : zoneColor(db),

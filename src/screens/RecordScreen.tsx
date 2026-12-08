@@ -256,6 +256,16 @@ const DURATION_PRESETS = [0.5, 1, 2, 3, 5, 10];
 // "Auto" is first and is the default: a forgotten language setting used to
 // force the wrong one onto the whole recording.
 const LANGUAGES = ["Auto", "English", "French", "Spanish", "German", "Arabic"];
+// What a language chip shows: the row fits on one line this way. The value
+// stored and sent stays the full name.
+const LANG_SHORT: Record<string, string> = {
+  Auto: "🌐 Auto",
+  English: "🇬🇧 EN",
+  French: "🇫🇷 FR",
+  Spanish: "🇪🇸 ES",
+  German: "🇩🇪 DE",
+  Arabic: "🇸🇦 AR",
+};
 
 function fmt(t: number) {
   const h = Math.floor(t / 3600);
@@ -2332,7 +2342,6 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
 
   return (
     <ScrollView contentContainerStyle={styles.container}>
-      <Text style={styles.title}>Record</Text>
       <SignedOutBanner />
 
       {!isRecording ? (
@@ -2396,8 +2405,8 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
         </View>
       ) : null}
 
+      {isRecording ? null : (
       <TouchableOpacity
-        disabled={isRecording}
         onPress={() => {
           refreshMic();
           setPickerOpen((o) => !o);
@@ -2410,9 +2419,10 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
           ]}
         >
           {micLabel}
-          {isRecording ? "" : pickerOpen ? "  ▴" : "  ▾"}
+          {pickerOpen ? "  ▴" : "  ▾"}
         </Text>
       </TouchableOpacity>
+      )}
       {pickerOpen && !isRecording ? (
         <View style={styles.micPicker}>
           {micChoices.map((c) => (
@@ -2449,12 +2459,21 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
               <Text style={[styles.elapsed, paused && styles.elapsedPaused]}>
                 {fmt(elapsed)}
               </Text>
-              <Text style={styles.remaining}>
-                {liveOn.current
-                  ? "🔴 live transcribing"
-                  : paused
-                  ? "paused"
-                  : `auto-stops in ${fmt(Math.max(0, durationH * 3600 - elapsed))}`}
+              <Text style={styles.remaining} numberOfLines={1}>
+                {liveOn.current ? (
+                  "🔴 live"
+                ) : paused ? (
+                  "paused"
+                ) : (
+                  // Time left before the cap stops the take.
+                  <Text style={styles.remainingLeft}>−{fmt(Math.max(0, durationH * 3600 - elapsed))}</Text>
+                )}
+              </Text>
+              <Text
+                numberOfLines={1}
+                style={[styles.micLine, styles.micLineRec, micOff ? styles.micLineOff : actual && actual.type !== "builtin" ? styles.micLineOn : null]}
+              >
+                {micLabel}
               </Text>
             </View>
             <View style={styles.timerWave}>
@@ -2462,7 +2481,6 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
             </View>
           </View>
           <ActivityStrip buckets={buildBuckets()} />
-          <Text style={styles.metaLine}>adjust anything below — live</Text>
           {warning ? <Text style={styles.warning}>{warning}</Text> : null}
         </View>
       )}
@@ -2615,17 +2633,22 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
           setIsPrivate(p.private);
           setTags(p.tags);
         }}
+        beside={
+          <View>
+            <Text style={styles.besideLabel}>WHAT IS THIS?</Text>
+            <TextInput
+              style={[styles.noteInput, { marginTop: 8 }]}
+              value={note}
+              onChangeText={setNote}
+              placeholder="e.g. tyler explaining his work"
+              placeholderTextColor="#6b7280"
+              multiline
+            />
+          </View>
+        }
       />
 
-      <Text style={styles.label}>What is this?</Text>
-      <TextInput
-        style={styles.noteInput}
-        value={note}
-        onChangeText={setNote}
-        placeholder="e.g. tyler explaining his work"
-        placeholderTextColor="#6b7280"
-        multiline
-      />
+
 
       <Text style={styles.label}>
         {isRecording ? "Time limit (hours)" : "Max duration (hours)"}
@@ -2651,16 +2674,16 @@ Transcript: ${rec.transcriptStatus} · Upload: ${rec.uploadStatus}`
         ))}
       </View>
 
-      <Text style={styles.label}>Language</Text>
-      <View style={styles.wrap}>
+      <View style={styles.langRow}>
         {LANGUAGES.map((l) => (
           <TouchableOpacity
             key={l}
-            style={[styles.chip, language === l && styles.chipOn]}
+            style={[styles.chip, styles.langChip, language === l && styles.chipOn]}
             onPress={() => setLanguage(l)}
+            accessibilityLabel={l}
           >
-            <Text style={[styles.chipTxt, language === l && styles.chipTxtOn]}>
-              {l}
+            <Text numberOfLines={1} style={[styles.chipTxt, language === l && styles.chipTxtOn]}>
+              {LANG_SHORT[l] ?? l}
             </Text>
           </TouchableOpacity>
         ))}
@@ -2796,7 +2819,9 @@ const styles = StyleSheet.create({
   timerWave: { flex: 2, marginLeft: 12 },
   elapsed: { color: "#fff", fontSize: 40, fontWeight: "200", fontVariant: ["tabular-nums"] },
   elapsedPaused: { color: "#fbbf24" },
-  remaining: { color: "#9aa0a6", fontSize: 14, marginTop: 6 },
+  remaining: { color: "#9aa0a6", fontSize: 12, marginTop: 2 },
+  remainingLeft: { color: "#f87171", fontSize: 12, fontVariant: ["tabular-nums"] },
+  micLineRec: { marginTop: 2 },
   metaLine: { color: "#6b7280", fontSize: 13, marginTop: 8 },
   warning: { color: "#f87171", fontSize: 14, marginTop: 10, textAlign: "center", lineHeight: 20 },
   controlRow: { flexDirection: "row", gap: 12, marginTop: 18 },
@@ -2872,6 +2897,9 @@ const styles = StyleSheet.create({
   presetSaveTxt: { color: "#fff", fontSize: 13, fontWeight: "700" },
   micLine: { color: "#7c828a", fontSize: 12, marginTop: 8 },
   micLineOn: { color: "#6fd08c", fontWeight: "700" },
+  besideLabel: { color: "#7c828a", fontSize: 11, fontWeight: "700", letterSpacing: 1.1 },
+  langRow: { flexDirection: "row", gap: 4, marginTop: 14 },
+  langChip: { flex: 1, alignItems: "center", paddingHorizontal: 2, paddingVertical: 7 },
   micLineOff: { color: "#f59e0b", fontWeight: "700" },
   micPicker: { alignSelf: "stretch", marginTop: 8, backgroundColor: "#1b1e24", borderRadius: 10, overflow: "hidden" },
   micOpt: { paddingVertical: 10, paddingHorizontal: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: "#2a2e36" },

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { ReactNode, useEffect, useMemo, useState } from "react";
 import {
   Alert,
   StyleSheet,
@@ -70,9 +70,12 @@ function Chip({
 export default function PlacementPicker({
   value,
   onChange,
+  beside,
 }: {
   value: Placement;
   onChange: (next: Placement) => void;
+  /** Shown in a column to the right of the tags, to save a row. */
+  beside?: ReactNode;
 }) {
   const [history, setHistory] = useState<string[]>([]);
   const [custom, setCustom] = useState<Record<string, string[]>>({});
@@ -200,17 +203,22 @@ export default function PlacementPicker({
 
       <View style={styles.divider} />
 
-      <Text style={styles.section}>TAGS</Text>
-      <View style={styles.row}>
-        {tags.map((t) => (
-          <Chip
-            key={t}
-            label={`#${t}`}
-            on={value.tags.includes(t)}
-            onPress={() => toggleTag(t)}
-          />
-        ))}
-        <Chip label="new tag" ghost onPress={() => setAdding("tag")} />
+      <View style={beside ? styles.cols : null}>
+        <View style={beside ? styles.col : null}>
+          <Text style={styles.section}>TAGS</Text>
+          <View style={styles.row}>
+            {tags.map((t) => (
+              <Chip
+                key={t}
+                label={`#${t}`}
+                on={value.tags.includes(t)}
+                onPress={() => toggleTag(t)}
+              />
+            ))}
+            <Chip label="new tag" ghost onPress={() => setAdding("tag")} />
+          </View>
+        </View>
+        {beside ? <View style={styles.col}>{beside}</View> : null}
       </View>
 
       {adding ? (
@@ -255,6 +263,8 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     letterSpacing: 1.1,
   },
+  cols: { flexDirection: "row", gap: 12 },
+  col: { flex: 1 },
   divider: { height: 1, backgroundColor: "#23262d", marginTop: 12, marginBottom: 12 },
   row: { flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 8 },
   chip: {
