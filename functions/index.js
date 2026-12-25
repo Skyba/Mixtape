@@ -609,6 +609,9 @@ router.get("/audio", requireScope("read:audio"), async (req, res) => {
   }
 });
 
+// Before the REST router, whose private-recording gate would refuse /mcp
+// (it carries no ?id=); the MCP tools do the same filtering themselves.
+apiApp.use(["/v1/mcp", "/api/v1/mcp"], require("./mcp").makeMcp({ canon, authKey, listRow, apiView, version: "1" }));
 apiApp.use(["/v1", "/api/v1"], router);
 exports.api = onRequest({ region: "us-central1", invoker: "public" }, apiApp);
 
