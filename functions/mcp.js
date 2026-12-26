@@ -163,8 +163,12 @@ function makeMcp({ canon, authKey, listRow, apiView, version }) {
     },
     async get_recording(req, a) {
       need(req, "read:meta");
-      const { summaryHistory, ...v } = apiView(await visibleDoc(req, a.id));
-      return v;
+      // The useful part only: the document also carries pipeline internals
+      // and the per-second loudness array, which would fill Claude's context.
+      const v = apiView(await visibleDoc(req, a.id));
+      const keep = ["id", "recordedAt", "durationSeconds", "speakers", "speakerLabels", "owner_label", "meIncluded", "topic", "summary",
+        "folder", "tags", "note", "place", "inputName", "language", "detectedLanguage", "transcriptStatus", "transcriptRevision", "private"];
+      return Object.fromEntries(keep.filter((k) => v[k] !== undefined && v[k] !== null).map((k) => [k, v[k]]));
     },
   };
 
